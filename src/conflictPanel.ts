@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import * as path from 'path';
 import { SvnService, ConflictFile } from './svnService';
-import { TemplateManager } from './templateManager';
+import { escapeHtml, TemplateManager } from './templateManager';
 
 /**
  * SVN冲突处理面板
@@ -11,6 +11,7 @@ export class SvnConflictPanel {
     private readonly _panel: vscode.WebviewPanel;
     private _disposables: vscode.Disposable[] = [];
     private _conflictFiles: ConflictFile[] = [];
+    private controller?:AbortController;
     private _isScanning: boolean = false;
     private _isResolving: boolean = false;
     private readonly templateManager: TemplateManager;
@@ -27,7 +28,7 @@ export class SvnConflictPanel {
         this.outputChannel = vscode.window.createOutputChannel('SVN冲突处理');
         
         // 设置初始状态
-        this._update('scanning');
+
 
         this._panel.onDidDispose(() => this.dispose(), null, this._disposables);
         this._setupMessageHandlers();
@@ -46,7 +47,7 @@ export class SvnConflictPanel {
             : undefined;
 
         // 如果已经有面板，直接显示
-        if (SvnConflictPanel.currentPanel) {
+        if (SvnConflictPanel.currentPanel?.folderPath===folderPath) {
             SvnConflictPanel.currentPanel._panel.reveal(column);
             // 重新扫描
             await SvnConflictPanel.currentPanel._startScan();
@@ -72,7 +73,9 @@ export class SvnConflictPanel {
     }
 
     public dispose() {
-        SvnConflictPanel.currentPanel = undefined;
+        this.controller?.abort();
+        this.outputChannel.dispose();
+        if(SvnConflictPanel.currentPanel===this) SvnConflictPanel.currentPanel = undefined;
 
         this._panel.dispose();
 
@@ -99,20 +102,10 @@ export class SvnConflictPanel {
                 webview.cspSource
             );
 
-            // 替换数据（转义特殊字符）
-            html = html.replace(/{{folderPath}}/g, this.folderPath.replace(/\\/g, '/'));
-            html = html.replace(/{{folderName}}/g, path.basename(this.folderPath));
-            html = html.replace(/{{state}}/g, state);
-            
-            // 转义JSON字符串中的特殊字符
-            const conflictFilesJson = JSON.stringify(this._conflictFiles)
-                .replace(/\\/g, '\\\\')
-                .replace(/"/g, '\\"')
-                .replace(/\n/g, '\\n')
-                .replace(/\r/g, '\\r');
-            html = html.replace(/{{conflictFiles}}/g, conflictFilesJson);
-            html = html.replace(/{{conflictCount}}/g, this._conflictFiles.length.toString());
-
+            html=html.replace(/{{folderName}}/g,()=>escapeHtml(this.folderPath))
+                .replace(/{{state}}/g,state)
+                .replace(/{{conflictFiles}}/g,()=>JSON.stringify(this._conflictFiles).replace(/</g,'\\u003c'))
+                .replace(/{{conflictCount}}/g,String(this._conflictFiles.length));
             return html;
         } catch (error: any) {
             this.outputChannel.appendLine(`加载模板失败: ${error.message}`);
@@ -134,6 +127,8 @@ export class SvnConflictPanel {
     private _setupMessageHandlers() {
         this._panel.webview.onDidReceiveMessage(
             async message => {
+                if(message.command==='cancel') {this.controller?.abort();return;}
+                if(this._isResolving || (message.filePath && !this._conflictFiles.some(e=>e.path===message.filePath))) return;
                 switch (message.command) {
                     case 'startScan':
                         await this._startScan();
@@ -144,7 +139,7 @@ export class SvnConflictPanel {
                         break;
                     
                     case 'markResolved':
-                        await this._markResolved(message.filePath);
+                        await this._resolveConflict(message.filePath,'working');
                         break;
                     
                     case 'resolveAll':
@@ -173,6 +168,7 @@ export class SvnConflictPanel {
             return;
         }
 
+        const controller=this.controller=new AbortController();
         this._isScanning = true;
         this._conflictFiles = [];
         await this._update('scanning');
@@ -185,7 +181,7 @@ export class SvnConflictPanel {
             });
 
             // 执行扫描
-            this._conflictFiles = await this.svnService.scanConflicts(
+            this._conflictFiles = await this.svnService.operations.scanConflicts(
                 this.folderPath,
                 (currentFile, progress) => {
                     // 发送进度更新
@@ -194,8 +190,9 @@ export class SvnConflictPanel {
                         currentFile: path.basename(currentFile),
                         progress
                     });
-                }
+                },controller.signal
             );
+            if(controller.signal.aborted) {this._isScanning=false;this._panel.dispose();return;}
 
             this._isScanning = false;
 
@@ -214,6 +211,7 @@ export class SvnConflictPanel {
             }
         } catch (error: any) {
             this._isScanning = false;
+            if(controller.signal.aborted){this._panel.dispose();return;}
             this.outputChannel.appendLine(`扫描冲突失败: ${error.message}`);
             
             // 发送错误消息
@@ -243,7 +241,12 @@ export class SvnConflictPanel {
                 filePath
             });
 
-            await this.svnService.resolveConflict(filePath, strategy);
+            if(strategy==='working' && this._conflictFiles.find(f=>f.path===filePath)?.conflictType!=='text' &&
+                await vscode.window.showWarningMessage('确认已手动处理该节点的树或属性冲突？',{modal:true,detail:filePath},'标记已解决')!=='标记已解决') {
+                await this._update('list');
+                return;
+            }
+            await this.svnService.operations.resolveConflict(filePath, strategy);
 
             // 从列表中移除已解决的文件
             this._conflictFiles = this._conflictFiles.filter(f => f.path !== filePath);
@@ -280,37 +283,6 @@ export class SvnConflictPanel {
     }
 
     /**
-     * 标记冲突已解决
-     */
-    private async _markResolved(filePath: string) {
-        try {
-            await this.svnService.markResolved(filePath);
-
-            // 从列表中移除
-            this._conflictFiles = this._conflictFiles.filter(f => f.path !== filePath);
-
-            // 发送消息
-            this._panel.webview.postMessage({
-                command: 'resolveCompleted',
-                filePath,
-                remainingCount: this._conflictFiles.length
-            });
-
-            // 更新界面
-            if (this._conflictFiles.length === 0) {
-                await this._update('completed');
-            } else {
-                await this._update('list');
-            }
-
-            vscode.window.showInformationMessage(`冲突已标记为已解决: ${path.basename(filePath)}`);
-        } catch (error: any) {
-            this.outputChannel.appendLine(`标记冲突已解决失败: ${error.message}`);
-            vscode.window.showErrorMessage(`标记冲突已解决失败: ${error.message}`);
-        }
-    }
-
-    /**
      * 批量解决冲突
      */
     private async _resolveAll(strategy: 'mine' | 'theirs' | 'working') {
@@ -337,6 +309,7 @@ export class SvnConflictPanel {
 
         try {
             this._isResolving = true;
+            const controller=this.controller=new AbortController();
             await this._update('resolving');
 
             // 发送批量解决开始消息
@@ -345,31 +318,12 @@ export class SvnConflictPanel {
                 count: this._conflictFiles.length
             });
 
-            const filePaths = this._conflictFiles.map(f => f.path);
-            
-            await this.svnService.resolveConflicts(
-                filePaths,
-                strategy,
-                (currentFile, progress) => {
-                    // 发送进度更新
-                    this._panel.webview.postMessage({
-                        command: 'resolveProgress',
-                        currentFile: path.basename(currentFile),
-                        progress
-                    });
-                }
-            );
-
-            // 清空列表
-            this._conflictFiles = [];
-
-            // 发送批量解决完成消息
-            this._panel.webview.postMessage({
-                command: 'resolveAllCompleted'
-            });
-
-            await this._update('completed');
-            vscode.window.showInformationMessage(`所有冲突已解决！`);
+            const result=await this.svnService.operations.resolveConflicts(this._conflictFiles.map(f=>f.path),strategy,
+                (currentFile,progress)=>this._panel.webview.postMessage({command:'resolveProgress',currentFile,progress}),controller.signal);
+            await this._startScan();
+            const summary='解决成功 '+result.succeeded+' 项，失败 '+result.failures.length+' 项，未执行 '+result.skipped+' 项';
+            if(result.failures.length) vscode.window.showWarningMessage(summary,{modal:true,detail:result.failures.map(f=>f.file+' '+f.error).join('\n')});
+            else vscode.window.showInformationMessage(summary);
         } catch (error: any) {
             this.outputChannel.appendLine(`批量解决冲突失败: ${error.message}`);
             
@@ -400,7 +354,7 @@ export class SvnConflictPanel {
 
             // 显示信息提示
             vscode.window.showInformationMessage(
-                `文件已打开，请手动编辑解决冲突标记（<<<<<<<、=======、>>>>>>>），然后点击"标记已解决"`
+                `文件已打开，请手动编辑解决冲突标记（<<<<<<<、=======、>>>>>>>），保存后点击“保留当前合并结果”`
             );
         } catch (error: any) {
             this.outputChannel.appendLine(`打开文件失败: ${error.message}`);

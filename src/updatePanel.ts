@@ -1,3 +1,4 @@
+import {escapeHtml} from './templateManager';
 import * as vscode from 'vscode';
 import * as path from 'path';
 import { SvnService } from './svnService';
@@ -61,9 +62,10 @@ export class SvnUpdatePanel {
       ? vscode.window.activeTextEditor.viewColumn
       : undefined;
 
-    // 如果已经有面板，则显示它
-    if (SvnUpdatePanel.currentPanel) {
-      SvnUpdatePanel.currentPanel.panel.reveal(column);
+    const current=SvnUpdatePanel.currentPanel;
+    if(current && current.fsPath===fsPath && !current.isUpdating) {
+      current.panel.reveal(column);
+      await current.startUpdate();
       return;
     }
 
@@ -103,17 +105,11 @@ export class SvnUpdatePanel {
     this.updateWebview();
 
     try {
-      // 执行SVN更新命令并获取输出
-      const updateResult = await this.svnService.executeSvnCommand('update', this.fsPath);
-      
-      // 解析更新结果
-      this.updateOutput = this.formatUpdateOutput(updateResult);
-      
-      // 更新WebView内容
-      this.updateWebview();
-      
-      // 显示成功消息
-      vscode.window.showInformationMessage(`SVN更新完成`);
+      const result=await this.svnService.update(this.fsPath);
+      const label={updated:'更新完成',cancelled:'已取消更新',skipped:'已跳过更新',conflict:'更新存在冲突'}[result.status];
+      this.updateOutput=label+'\n'+(result.output ? this.formatUpdateOutput(result.output) : '');
+      if(result.status==='updated') vscode.window.showInformationMessage(this.fsPath+' '+label);
+      else vscode.window.showWarningMessage(this.fsPath+' '+label);
     } catch (error: any) {
       this.updateOutput = `更新失败: ${error.message}\n`;
       this.updateWebview();
@@ -184,7 +180,9 @@ export class SvnUpdatePanel {
   /**
    * 更新WebView内容
    */
+  private disposed=false;
   private updateWebview() {
+    if(this.disposed) return;
     const webview = this.panel.webview;
     webview.html = this.getHtmlForWebview();
   }
@@ -258,8 +256,8 @@ export class SvnUpdatePanel {
     <body>
       <div class="container">
         <h2>SVN更新</h2>
-        <div class="file-info">${this.fsPath}</div>
-        <div class="output-container">${this.updateOutput}</div>
+        <div class="file-info">${escapeHtml(this.fsPath)}</div>
+        <div class="output-container">${escapeHtml(this.updateOutput)}</div>
         
         <div class="button-container">
           <button id="update-button" class="update-button" ${this.isUpdating ? 'disabled' : ''}>
@@ -303,7 +301,8 @@ export class SvnUpdatePanel {
    * 释放资源
    */
   private dispose() {
-    SvnUpdatePanel.currentPanel = undefined;
+    if(SvnUpdatePanel.currentPanel===this) SvnUpdatePanel.currentPanel = undefined;
+    this.disposed=true;
 
     // 清理资源
     this.panel.dispose();

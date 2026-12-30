@@ -1,3 +1,5 @@
+import {escapeHtml} from './templateManager';
+import {namespace} from './extensionIdentity';
 import * as vscode from 'vscode';
 import * as path from 'path';
 import { SvnService } from './svnService';
@@ -25,7 +27,7 @@ export class SvnCheckoutPanel {
   
   // 检出状态
   private _isCheckingOut = false;
-  private _isCancelled = false;
+  private controller?:AbortController;
 
   /**
    * 创建或显示检出面板
@@ -46,11 +48,13 @@ export class SvnCheckoutPanel {
       ? vscode.window.activeTextEditor.viewColumn
       : undefined;
 
-    // 如果已有面板存在，则显示它
-    if (SvnCheckoutPanel.currentPanel) {
-      SvnCheckoutPanel.currentPanel._panel.reveal(column);
+    const current=SvnCheckoutPanel.currentPanel;
+    if(current?._isCheckingOut) {
+      current._panel.reveal(column);
+      vscode.window.showWarningMessage('正在检出 '+current._targetDirectory+'，请在结束后再启动新检出');
       return;
     }
+    current?.dispose();
 
     // 否则，创建新面板
     const panel = vscode.window.createWebviewPanel(
@@ -129,7 +133,7 @@ export class SvnCheckoutPanel {
     }
 
     this._isCheckingOut = true;
-    this._isCancelled = false;
+    const controller=this.controller=new AbortController();
 
     // 发送开始检出消息到webview
     this._panel.webview.postMessage({
@@ -141,31 +145,36 @@ export class SvnCheckoutPanel {
 
     try {
       // 执行检出操作
-      const result = await this._svnService.checkout(
+      const result = await this._svnService.operations.checkout(
         this._svnUrl,
         this._targetDirectory,
         this._credentials?.username,
         this._credentials?.password,
         (message: string, progress?: number) => {
           // 发送进度更新到webview
-          if (!this._isCancelled) {
+          if (!controller.signal.aborted) {
             this._panel.webview.postMessage({
               command: 'updateProgress',
               message,
               progress
             });
           }
-        }
+        },controller.signal
       );
 
-      if (this._isCancelled) {
+      if(this.disposed) return;
+      if (result.cancelled) {
         // 检出被取消
         this._panel.webview.postMessage({
           command: 'updateStatus',
           status: 'cancelled',
-          message: '检出操作已取消',
+          message: '检出已取消，保留已写入内容',
           progress: 0
         });
+        if(await this._svnService.workingCopyRoot(this._targetDirectory)===this._targetDirectory &&
+           await vscode.window.showInformationMessage('已保留部分工作副本，可通过更新继续检出','继续更新')==='继续更新') {
+          await vscode.commands.executeCommand(namespace+'.updateDirectory',vscode.Uri.file(this._targetDirectory));
+        }
       } else if (result.success) {
         // 检出成功
         this._panel.webview.postMessage({
@@ -221,7 +230,7 @@ export class SvnCheckoutPanel {
    */
   private _cancelCheckout() {
     if (this._isCheckingOut) {
-      this._isCancelled = true;
+      this.controller?.abort();
       
       // 发送取消消息到webview
       this._panel.webview.postMessage({
@@ -236,8 +245,12 @@ export class SvnCheckoutPanel {
   /**
    * 释放资源
    */
+  private disposed=false;
   public dispose() {
-    SvnCheckoutPanel.currentPanel = undefined;
+    if(this.disposed) return;
+    this.disposed=true;
+    this.controller?.abort();
+    if(SvnCheckoutPanel.currentPanel===this) SvnCheckoutPanel.currentPanel = undefined;
 
     // 清理资源
     this._panel.dispose();
@@ -455,15 +468,15 @@ export class SvnCheckoutPanel {
         <div class="info-section">
             <div class="info-item">
                 <span class="info-label">🌐 SVN地址:</span>
-                <span class="info-value">${this._svnUrl}</span>
+                <span class="info-value">${escapeHtml(this._svnUrl)}</span>
             </div>
             <div class="info-item">
                 <span class="info-label">📁 目标目录:</span>
-                <span class="info-value">${this._targetDirectory}</span>
+                <span class="info-value">${escapeHtml(this._targetDirectory)}</span>
             </div>
             <div class="info-item">
                 <span class="info-label">🔐 认证方式:</span>
-                <span class="info-value">${this._credentials?.username ? `用户名: ${this._credentials.username}` : '使用默认凭据'}</span>
+                <span class="info-value">${this._credentials?.username ? `用户名: ${escapeHtml(this._credentials.username)}` : '使用默认凭据'}</span>
             </div>
         </div>
         
@@ -557,7 +570,7 @@ export class SvnCheckoutPanel {
                     break;
             }
             
-            statusMessage.innerHTML = '<span class="icon">' + icon + '</span><span>' + message + '</span>';
+            statusMessage.textContent = icon + ' ' + message;
             
             // 更新详细信息
             if (details) {

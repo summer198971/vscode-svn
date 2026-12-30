@@ -1,3 +1,4 @@
+import { createHash } from 'crypto';
 import * as vscode from 'vscode';
 import * as path from 'path';
 import * as fs from 'fs';
@@ -15,45 +16,43 @@ export class CommitLogStorage {
   private prefixes: string[] = [];
   private static readonly MAX_PREFIX_HISTORY = 10;
 
-  constructor(context: vscode.ExtensionContext) {
+  constructor(
+    context: vscode.ExtensionContext,
+    private root: string,
+    private uuid: string,
+    private legacyFolder?: string
+  ) {
     this.context = context;
     this.logs = this.loadLogs();
     this.prefixes = this.loadPrefixes();
   }
-
-  /**
-   * 获取日志存储路径
-   * 每次调用时都重新计算，确保使用最新的工作区
-   */
-  private getStoragePath(): string {
-    // 获取当前工作区根目录
-    let workspaceRoot = '';
-    if (vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders.length > 0) {
-      workspaceRoot = vscode.workspace.workspaceFolders[0].uri.fsPath;
-    } else {
-      // 如果没有工作区，则使用扩展的全局存储路径作为备选
-      workspaceRoot = this.context.globalStoragePath;
-    }
-    
-    // 在工作区根目录下创建 .svn-logs 隐藏文件夹
-    return path.join(workspaceRoot, '.svn-logs', 'commit_logs.json');
+  private get directory() {
+    const key = createHash('sha256')
+      .update(JSON.stringify([this.uuid, this.root]))
+      .digest('hex');
+    return path.join(this.context.globalStorageUri?.fsPath || this.context.globalStoragePath, 'history', key);
   }
-
-  /**
-   * 获取前缀存储路径 - 使用全局存储，以用户/本机为单位
-   */
-  private getPrefixStoragePath(): string {
-    // 使用扩展的全局存储路径，这样所有项目都能共享前缀历史
-    const globalStoragePath = this.context.globalStorageUri?.fsPath || this.context.globalStoragePath;
-    return path.join(globalStoragePath, 'svn_prefix_history.json');
+  private getStoragePath() {
+    return path.join(this.directory, 'commit_logs.json');
+  }
+  private getPrefixStoragePath() {
+    return path.join(this.directory, 'prefixes.json');
   }
 
   /**
    * 加载历史日志
    */
-  private loadLogs(): Array<{timestamp: number; message: string; filePath: string}> {
+  private loadLogs(): Array<{ timestamp: number; message: string; filePath: string }> {
     try {
-      const storagePath = this.getStoragePath();
+      let storagePath = this.getStoragePath();
+      if (!fs.existsSync(storagePath)) {
+        const folder = this.legacyFolder;
+        storagePath =
+          [this.root, folder]
+            .filter(Boolean)
+            .map((f) => path.join(f!, '.svn-logs', 'commit_logs.json'))
+            .find((f) => fs.existsSync(f)) || storagePath;
+      }
       if (fs.existsSync(storagePath)) {
         const data = fs.readFileSync(storagePath, 'utf8');
         return JSON.parse(data);
@@ -69,7 +68,12 @@ export class CommitLogStorage {
    */
   private loadPrefixes(): string[] {
     try {
-      const prefixPath = this.getPrefixStoragePath();
+      let prefixPath = this.getPrefixStoragePath();
+      if (!fs.existsSync(prefixPath))
+        prefixPath = path.join(
+          this.context.globalStorageUri?.fsPath || this.context.globalStoragePath,
+          'svn_prefix_history.json'
+        );
       if (fs.existsSync(prefixPath)) {
         const data = fs.readFileSync(prefixPath, 'utf8');
         return JSON.parse(data);
@@ -118,6 +122,7 @@ export class CommitLogStorage {
    * 添加新的提交日志
    */
   public addLog(message: string, filePath: string): void {
+    this.logs = this.loadLogs();
     this.logs.unshift({
       timestamp: Date.now(),
       message,
@@ -128,12 +133,6 @@ export class CommitLogStorage {
       this.logs = this.logs.slice(0, 100);
     }
     this.saveLogs();
-    
-    // 尝试提取前缀并保存
-    const lines = message.split('\n');
-    if (lines.length > 0 && lines[0].trim()) {
-      this.addPrefix(lines[0].trim());
-    }
   }
 
   /**
@@ -141,19 +140,20 @@ export class CommitLogStorage {
    */
   public addPrefix(prefix: string): void {
     // 如果前缀已存在，先移除它
+    this.prefixes = this.loadPrefixes();
     const index = this.prefixes.indexOf(prefix);
     if (index !== -1) {
       this.prefixes.splice(index, 1);
     }
-    
+
     // 添加到列表开头
     this.prefixes.unshift(prefix);
-    
+
     // 限制数量
     if (this.prefixes.length > CommitLogStorage.MAX_PREFIX_HISTORY) {
       this.prefixes = this.prefixes.slice(0, CommitLogStorage.MAX_PREFIX_HISTORY);
     }
-    
+
     this.savePrefixes();
   }
 
@@ -161,7 +161,7 @@ export class CommitLogStorage {
    * 获取历史日志
    * 每次获取前重新加载，确保数据最新
    */
-  public getLogs(): Array<{timestamp: number; message: string; filePath: string}> {
+  public getLogs(): Array<{ timestamp: number; message: string; filePath: string }> {
     // 重新加载日志，确保获取最新数据
     this.logs = this.loadLogs();
     return this.logs;
@@ -183,29 +183,4 @@ export class CommitLogStorage {
     const prefixes = this.getPrefixes();
     return prefixes.length > 0 ? prefixes[0] : '';
   }
-
-  /**
-   * 生成提交日志
-   * @param diff 文件差异信息
-   * @returns 生成的提交日志
-   */
-  public async generateCommitMessage(diff: string): Promise<string> {
-    try {
-        // 检查AI配置
-        const config = vscode.workspace.getConfiguration('vscode-svn');
-        const apiUrl = config.get<string>('aiApiUrl', '');
-        const modelId = config.get<string>('aiModelId', '');
-        const apiKey = config.get<string>('aiApiKey', '');
-
-        if (!apiUrl || !modelId || !apiKey) {
-            throw new Error('请先配置AI服务信息（API地址、模型ID和API密钥）');
-        }
-
-        // 这里应该调用AI服务，为简化示例，返回一个基础的响应
-        // 实际使用中应该创建AiService实例并调用generateCommitMessage方法
-        return '自动生成的提交日志：\n' + diff.split('\n').slice(0, 3).join('\n');
-    } catch (error: any) {
-        throw new Error(`生成提交日志失败: ${error.message}`);
-    }
-  }
-} 
+}

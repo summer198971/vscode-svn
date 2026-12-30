@@ -1,3 +1,8 @@
+import { namespace, settings } from './extensionIdentity';
+import { existsSync } from 'fs';
+import type { SvnService } from './svnService';
+import { validateIgnorePath } from './svnIgnore';
+import { inside } from './svnArgs';
 import * as vscode from 'vscode';
 import * as path from 'path';
 import { minimatch } from 'minimatch';
@@ -7,7 +12,68 @@ import { minimatch } from 'minimatch';
  * 用于过滤不需要进行SVN操作的文件和文件夹
  */
 export class SvnFilterService {
-  
+  private readonly localKey = namespace + '.localIgnoredPaths';
+  private localPaths: Set<string>;
+  private pending: Promise<unknown> = Promise.resolve();
+
+  constructor(private readonly storage?: vscode.Memento, private readonly svn?: SvnService) {
+    this.localPaths = new Set(storage?.get<string[]>(this.localKey, []));
+  }
+
+  private localPath(file: string) {
+    const absolute = path.resolve(file);
+    return process.platform === 'win32' ? absolute.toLowerCase() : absolute;
+  }
+
+  /** 目录规则按完整路径向上查找，不能跨入独立工作副本。 */
+  isLocallyIgnored(file: string, root?: string): boolean {
+    if (!this.localPaths.size) return false;
+    const target = this.localPath(file);
+    const boundary = root && this.localPath(root);
+    let current = target;
+    while (!this.localPaths.has(current)) {
+      const parent = path.dirname(current);
+      if (parent === current || current === boundary) return false;
+      current = parent;
+    }
+    return !!boundary || !this.crossesWorkingCopy(current, target);
+  }
+
+  private crossesWorkingCopy(parent: string, file: string): boolean {
+    for (let child = file; path.relative(child, parent); child = path.dirname(child)) {
+      if (existsSync(path.join(child, '.svn'))) return true;
+    }
+    return false;
+  }
+
+  hasLocalIgnoreBelow(directory: string): boolean {
+    for (const file of this.localPaths) {
+      if (inside(directory, file) && !this.crossesWorkingCopy(directory, file)) return true;
+    }
+    return false;
+  }
+
+  async setLocalIgnore(file: string, ignored: boolean): Promise<boolean> {
+    const storage = this.storage;
+    if (!storage) throw new Error('无法访问插件本地存储');
+    const target = this.localPath(file);
+    validateIgnorePath(target);
+    // 不同工作副本共用一份本机设置，持久化成功后再发布新的规则集合。
+    const persist = async () => {
+      if (this.localPaths.has(target) === ignored) return false;
+      const updated = new Set(this.localPaths);
+      if (ignored) updated.add(target);
+      else updated.delete(target);
+      await storage.update(this.localKey, Array.from(updated));
+      this.localPaths = updated;
+      return true;
+    };
+    const change = () => this.svn ? this.svn.write(file, persist) : persist();
+    const current = this.pending.then(change, change);
+    this.pending = current;
+    return current;
+  }
+
   /**
    * 检查文件是否应该被排除
    * @param filePath 文件路径
@@ -15,7 +81,8 @@ export class SvnFilterService {
    * @returns 是否应该被排除
    */
   public shouldExcludeFile(filePath: string, basePath?: string): boolean {
-    const config = vscode.workspace.getConfiguration('vscode-svn');
+    if (this.isLocallyIgnored(filePath, basePath)) return true;
+    const config = settings();
     const excludeFiles = config.get<string[]>('excludeFiles', []);
     const excludeFolders = config.get<string[]>('excludeFolders', []);
     
@@ -32,6 +99,7 @@ export class SvnFilterService {
     
     // 检查路径中是否包含被排除的文件夹
     const pathParts = relativePath.split(path.sep);
+    if (pathParts.includes('.svn-logs') || pathParts.includes('.svn')) return true;
     for (const part of pathParts) {
       if (excludeFolders.includes(part)) {
         return true;
@@ -48,7 +116,8 @@ export class SvnFilterService {
    * @returns 是否应该被排除
    */
   public shouldExcludeFolder(folderPath: string, basePath?: string): boolean {
-    const config = vscode.workspace.getConfiguration('vscode-svn');
+    if (this.isLocallyIgnored(folderPath, basePath)) return true;
+    const config = settings();
     const excludeFolders = config.get<string[]>('excludeFolders', []);
     
     // 获取文件夹名和相对路径
@@ -62,6 +131,7 @@ export class SvnFilterService {
     
     // 检查相对路径中是否包含被排除的文件夹
     const pathParts = relativePath.split(path.sep);
+    if (pathParts.includes('.svn-logs') || pathParts.includes('.svn')) return true;
     for (const part of pathParts) {
       if (excludeFolders.includes(part)) {
         return true;
@@ -100,7 +170,7 @@ export class SvnFilterService {
   private matchPattern(text: string, pattern: string): boolean {
     try {
       // 使用minimatch进行glob模式匹配
-      return minimatch(text, pattern, { 
+      return minimatch(text.split(path.sep).join('/'), pattern.split(path.sep).join('/'), {
         matchBase: true,  // 允许基础名称匹配
         dot: true,        // 匹配以.开头的文件
         nocase: process.platform === 'win32'  // Windows下忽略大小写
@@ -116,7 +186,7 @@ export class SvnFilterService {
    * @returns 排除配置对象
    */
   public getExcludeConfig(): { files: string[], folders: string[] } {
-    const config = vscode.workspace.getConfiguration('vscode-svn');
+    const config = settings();
     return {
       files: config.get<string[]>('excludeFiles', []),
       folders: config.get<string[]>('excludeFolders', [])
@@ -129,7 +199,7 @@ export class SvnFilterService {
    * @param folders 排除的文件夹列表
    */
   public async updateExcludeConfig(files: string[], folders: string[]): Promise<void> {
-    const config = vscode.workspace.getConfiguration('vscode-svn');
+    const config = settings();
     await config.update('excludeFiles', files, vscode.ConfigurationTarget.Workspace);
     await config.update('excludeFolders', folders, vscode.ConfigurationTarget.Workspace);
   }
@@ -140,6 +210,7 @@ export class SvnFilterService {
   public showExcludeInfo(): void {
     const config = this.getExcludeConfig();
     const message = `当前排除配置：\n\n文件模式：\n${config.files.join('\n')}\n\n文件夹：\n${config.folders.join('\n')}`;
-    vscode.window.showInformationMessage(message, { modal: true });
+    const local = Array.from(this.localPaths).join('\n') || '无';
+    vscode.window.showInformationMessage(message + '\n\n仅本地忽略：\n' + local, { modal: true });
   }
 } 

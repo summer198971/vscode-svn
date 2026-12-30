@@ -1,3 +1,8 @@
+import { settings, namespace } from './extensionIdentity';
+import { execFile } from 'child_process';
+import { promisify } from 'util';
+import { minimatch } from 'minimatch';
+import { svnTarget } from './svnArgs';
 import * as vscode from 'vscode';
 
 /**
@@ -16,7 +21,7 @@ export interface SvnCredential {
  * 负责管理多仓库的认证信息存储和检索
  */
 export class SvnAuthService {
-  private static readonly CREDENTIAL_KEY = 'vscode-svn.credentials';
+  private static readonly CREDENTIAL_KEY = namespace + '.credentials';
   private context: vscode.ExtensionContext;
 
   constructor(context: vscode.ExtensionContext) {
@@ -29,26 +34,22 @@ export class SvnAuthService {
    * @returns 认证信息或undefined
    */
   public async getCredential(repoUrl: string): Promise<SvnCredential | undefined> {
-    try {
-      const credentials = await this.getAllCredentials();
-      
-      // 精确匹配
-      if (credentials[repoUrl]) {
-        return credentials[repoUrl];
-      }
-      
-      // 域名匹配（支持子路径）
-      for (const [storedUrl, credential] of Object.entries(credentials)) {
-        if (this.isUrlMatch(repoUrl, storedUrl)) {
-          return credential;
-        }
-      }
-      
-      return undefined;
-    } catch (error) {
-      console.error('获取认证信息失败:', error);
-      return undefined;
+    const config = settings();
+    const timeout = config.get<number>('authenticationConfig.credentialTimeout', 86400) * 1000;
+    const patterns = config.get<Record<string, string>>('authenticationConfig.serverPatterns', {});
+    const credentials = await this.getAllCredentials();
+    const valid = (key: string) =>
+      credentials[key] && (!timeout || Date.now() - credentials[key].lastUsed.getTime() < timeout);
+    const match = (key: string) => ({ ...credentials[key], serverUrl: key });
+    if (valid(repoUrl)) return match(repoUrl);
+    for (const [pattern, key] of Object.entries(patterns).sort((a, b) => b[0].length - a[0].length)) {
+      if (valid(key) && minimatch(repoUrl, pattern, { dot: true, nonegate: true, nocomment: true }))
+        return match(key);
     }
+    const key = Object.keys(credentials)
+      .filter((key) => valid(key) && this.isUrlMatch(repoUrl, key))
+      .sort((a, b) => new URL(b).pathname.length - new URL(a).pathname.length)[0];
+    return key ? match(key) : undefined;
   }
 
   /**
@@ -66,7 +67,7 @@ export class SvnAuthService {
   ): Promise<void> {
     try {
       const credentials = await this.getAllCredentials();
-      
+
       credentials[repoUrl] = {
         username,
         password,
@@ -74,12 +75,9 @@ export class SvnAuthService {
         lastUsed: new Date(),
         description
       };
-      
-      await this.context.secrets.store(
-        SvnAuthService.CREDENTIAL_KEY,
-        JSON.stringify(credentials)
-      );
-      
+
+      await this.context.secrets.store(SvnAuthService.CREDENTIAL_KEY, JSON.stringify(credentials));
+
       console.log(`已保存仓库 ${repoUrl} 的认证信息`);
     } catch (error: any) {
       console.error('保存认证信息失败:', error);
@@ -94,13 +92,10 @@ export class SvnAuthService {
   public async removeCredential(repoUrl: string): Promise<void> {
     try {
       const credentials = await this.getAllCredentials();
-      
+
       if (credentials[repoUrl]) {
         delete credentials[repoUrl];
-        await this.context.secrets.store(
-          SvnAuthService.CREDENTIAL_KEY,
-          JSON.stringify(credentials)
-        );
+        await this.context.secrets.store(SvnAuthService.CREDENTIAL_KEY, JSON.stringify(credentials));
         console.log(`已删除仓库 ${repoUrl} 的认证信息`);
       }
     } catch (error: any) {
@@ -129,18 +124,18 @@ export class SvnAuthService {
   public async getAllCredentials(): Promise<Record<string, SvnCredential>> {
     try {
       const credentialsJson = await this.context.secrets.get(SvnAuthService.CREDENTIAL_KEY);
-      
+
       if (!credentialsJson) {
         return {};
       }
-      
+
       const credentials = JSON.parse(credentialsJson);
-      
+
       // 恢复Date对象
       for (const credential of Object.values(credentials) as SvnCredential[]) {
         credential.lastUsed = new Date(credential.lastUsed);
       }
-      
+
       return credentials;
     } catch (error) {
       console.error('获取认证信息失败:', error);
@@ -155,89 +150,29 @@ export class SvnAuthService {
    */
   public async getRepositoryRootUrl(workingPath: string): Promise<string | null> {
     try {
-      // 使用svn info命令获取当前工作副本的完整URL
-      const { exec } = require('child_process');
-      const { promisify } = require('util');
-      const execAsync = promisify(exec);
-      
-      const result = await execAsync('svn info --show-item url', {
+      const result = await promisify(execFile)('svn', ['info', '--show-item', 'url', '.'], {
         cwd: workingPath,
-        encoding: 'utf8'
+        timeout: 10000
       });
-      
-      const fullUrl = result.stdout.trim();
-      console.log(`[SvnAuthService] 获取到完整SVN URL: ${fullUrl}`);
-      return fullUrl || null;
-    } catch (error) {
-      console.error('获取SVN URL失败:', error);
-      
-      // 降级方案：尝试获取仓库根URL
-      try {
-        const { exec } = require('child_process');
-        const { promisify } = require('util');
-        const execAsync = promisify(exec);
-        
-        const fallbackResult = await execAsync('svn info --show-item repos-root-url', {
-          cwd: workingPath,
-          encoding: 'utf8'
-        });
-        
-        const rootUrl = fallbackResult.stdout.trim();
-        console.log(`[SvnAuthService] 降级使用仓库根URL: ${rootUrl}`);
-        return rootUrl || null;
-      } catch (fallbackError) {
-        console.error('获取仓库根URL也失败:', fallbackError);
-        return null;
-      }
+      return result.stdout.trim() || null;
+    } catch {
+      return null;
     }
   }
 
-  /**
-   * URL匹配检查（支持项目级别的精确匹配）
-   * @param targetUrl 目标URL
-   * @param storedUrl 存储的URL
-   * @returns 是否匹配
-   */
-  private isUrlMatch(targetUrl: string, storedUrl: string): boolean {
+  /** 缺省仅向下继承，禁止相似目录名和子项目反向匹配。 */
+  private isUrlMatch(targetUrl: string, storedUrl: string) {
     try {
-      // 精确匹配优先
-      if (targetUrl === storedUrl) {
-        return true;
-      }
-      
-      const targetParsed = new URL(targetUrl);
-      const storedParsed = new URL(storedUrl);
-      
-      // 协议和主机必须匹配
-      if (targetParsed.protocol !== storedParsed.protocol ||
-          targetParsed.host !== storedParsed.host) {
-        return false;
-      }
-      
-      // 路径匹配策略：
-      // 1. 精确路径匹配
-      // 2. 父路径匹配（存储的URL是目标URL的父路径）
-      // 3. 子路径匹配（存储的URL是目标URL的子路径）
-      const targetPath = targetParsed.pathname.replace(/\/$/, '');
-      const storedPath = storedParsed.pathname.replace(/\/$/, '');
-      
-      // 父路径匹配：目标URL以存储URL开头（用于子项目访问父项目认证）
-      if (targetPath.startsWith(storedPath)) {
-        console.log(`[SvnAuthService] 父路径匹配: ${storedPath} -> ${targetPath}`);
-        return true;
-      }
-      
-      // 子路径匹配：存储URL以目标URL开头（用于父项目认证访问子项目）
-      if (storedPath.startsWith(targetPath)) {
-        console.log(`[SvnAuthService] 子路径匹配: ${targetPath} -> ${storedPath}`);
-        return true;
-      }
-      
+      const target = new URL(targetUrl),
+        stored = new URL(storedUrl);
+      const base = stored.pathname.replace(/\/+$/, '');
+      return (
+        target.protocol === stored.protocol &&
+        target.host === stored.host &&
+        (target.pathname === base || target.pathname.startsWith(base + '/'))
+      );
+    } catch {
       return false;
-    } catch (error) {
-      console.error('URL匹配检查失败:', error);
-      // URL解析失败，使用简单字符串匹配
-      return targetUrl.includes(storedUrl) || storedUrl.includes(targetUrl);
     }
   }
 
@@ -248,13 +183,10 @@ export class SvnAuthService {
   public async updateLastUsed(repoUrl: string): Promise<void> {
     try {
       const credentials = await this.getAllCredentials();
-      
+
       if (credentials[repoUrl]) {
         credentials[repoUrl].lastUsed = new Date();
-        await this.context.secrets.store(
-          SvnAuthService.CREDENTIAL_KEY,
-          JSON.stringify(credentials)
-        );
+        await this.context.secrets.store(SvnAuthService.CREDENTIAL_KEY, JSON.stringify(credentials));
       }
     } catch (error) {
       console.error('更新最后使用时间失败:', error);
@@ -274,21 +206,26 @@ export class SvnAuthService {
     password: string
   ): Promise<{ valid: boolean; error?: string }> {
     try {
-      const { exec } = require('child_process');
-      const { promisify } = require('util');
-      const execAsync = promisify(exec);
-      
-      const command = `svn info "${repoUrl}" --username "${username}" --password "${password}" --non-interactive --trust-server-cert`;
-      
-      await execAsync(command, {
-        timeout: 10000, // 10秒超时
-        encoding: 'utf8'
-      });
-      
+      await promisify(execFile)(
+        'svn',
+        [
+          'info',
+          '--username',
+          username,
+          '--password',
+          password,
+          '--non-interactive',
+          '--no-auth-cache',
+          '--trust-server-cert',
+          '--',
+          svnTarget(repoUrl)
+        ],
+        { timeout: 10000 }
+      );
       return { valid: true };
     } catch (error: any) {
       let errorMessage = '认证验证失败';
-      
+
       if (error.message.includes('E170001') || error.message.includes('Authentication failed')) {
         errorMessage = '用户名或密码错误';
       } else if (error.message.includes('E170013') || error.message.includes('Unable to connect')) {
@@ -296,7 +233,7 @@ export class SvnAuthService {
       } else if (error.message.includes('timeout')) {
         errorMessage = '连接超时';
       }
-      
+
       return { valid: false, error: errorMessage };
     }
   }
@@ -306,7 +243,7 @@ export class SvnAuthService {
    * @returns 是否自动保存认证信息
    */
   public getAutoSaveCredentials(): boolean {
-    const config = vscode.workspace.getConfiguration('vscode-svn');
+    const config = settings();
     return config.get('authenticationConfig.autoSaveCredentials', true);
   }
 
@@ -315,7 +252,7 @@ export class SvnAuthService {
    * @returns 认证失败时是否自动提示
    */
   public getDefaultAuthPrompt(): boolean {
-    const config = vscode.workspace.getConfiguration('vscode-svn');
+    const config = settings();
     return config.get('authenticationConfig.defaultAuthPrompt', true);
   }
 }

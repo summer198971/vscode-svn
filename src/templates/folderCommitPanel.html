@@ -1,97 +1,100 @@
-<!DOCTYPE html>
-<html>
+<!doctype html>
+<html lang="zh-CN">
 <head>
     <meta charset="UTF-8">
-    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline';">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-{{NONCE}}'">
+    <title>SVN 提交</title>
     <link rel="stylesheet" href="{{STYLE_URI}}">
 </head>
 <body>
-    <div class="filter-section">
-        <div class="checkbox-group">
-            <label>
-                <input type="checkbox" id="modified-checkbox" checked>
-                已修改
-            </label>
-            <label>
-                <input type="checkbox" id="added-checkbox" checked>
-                新增
-            </label>
-            <label>
-                <input type="checkbox" id="deleted-checkbox" checked>
-                已删除
-            </label>
-            <label>
-                <input type="checkbox" id="unversioned-checkbox" checked>
-                未版本控制
-            </label>
-            <label>
-                <input type="checkbox" id="missing-checkbox" checked>
-                丢失
-            </label>
-        </div>
-        <div class="extension-filter">
-            <label class="extension-filter-label">文件后缀筛选：</label>
-            <div class="extension-tags-container" id="extensionTagsContainer">
-                <!-- 动态生成的后缀标签将在这里显示 -->
+    <header>
+        <strong>SVN</strong>
+        <button class="current" aria-current="page" id="commit">提交</button>
+        <button id="log">日志</button>
+        <span class="separator"></span>
+        <button id="target" class="arrow" title="切换工作副本"><span>工作副本</span></button>
+        <button id="refresh" title="刷新变更 (F5)" aria-label="刷新变更">
+            <svg viewBox="0 0 16 16"><path d="M2 2v4h4M14 14v-4h-4M2 6a6.25 6.25 0 0 1 11.7 0M14 10A6.25 6.25 0 0 1 2.3 10"/></svg>
+        </button>
+    </header>
+    <main>
+        <aside>
+            <div class="bar tools">
+                <input id="search" type="search" aria-label="搜索文件或路径" placeholder="文件名或路径">
+                <button id="filter" aria-expanded="false" class="arrow" title="按状态、后缀和变更列表筛选">
+                    <svg viewBox="0 0 16 16"><path d="M1 2h14L9.5 8v5l-3 1V8Z"/></svg>筛选
+                </button>
+                <button id="actions" aria-expanded="false" class="arrow">操作</button>
+                <div class="popup" id="filters" hidden>
+                    <div class="filter-heading">状态<button id="reset">重置筛选</button></div>
+                    <div class="tags" id="statuses"></div>
+                    <div class="filter-heading">后缀<button id="allSuffixes">全选</button><button id="noSuffixes">清空</button></div>
+                    <div class="tags" id="suffixes"></div>
+                    <label>变更列表<select id="changelist"></select></label>
+                </div>
+                <div class="popup menu" id="commands" hidden>
+                    <small>已勾选的变更</small>
+                    <button data-action="setChangelist">移入变更列表…</button>
+                    <button data-action="removeChangelist">移出变更列表</button>
+                    <button data-action="revertFiles">恢复本地修改…</button>
+                    <button data-action="deleteFiles">删除…</button>
+                    <small>当前预览项</small>
+                    <button data-action="fileLog">查看 SVN 日志</button>
+                    <button data-action="ignoreLocal">仅本地忽略</button>
+                    <button data-action="ignoreShared">添加到团队忽略</button>
+                    <button data-action="unignoreLocal" hidden>撤销最近的本地忽略</button>
+                    <button data-action="unignoreShared" hidden>撤销最近的团队忽略</button>
+                </div>
             </div>
-            <div class="extension-actions">
-                <button class="extension-action-btn" id="selectAllExtensions" title="选择全部后缀">全选</button>
-                <button class="extension-action-btn" id="clearAllExtensions" title="清除全部选择">清空</button>
+            <div class="summary">
+                <label><input type="checkbox" id="selectAll" disabled>本地变更</label>
+                <small id="count"></small>
+                <button id="clear" hidden>清除筛选</button>
+                <small id="excluded"></small>
             </div>
-        </div>
-        <div class="changelist-filter">
-            <label class="changelist-filter-label">Changelist：</label>
-            <select id="changelistFilter">
-                {{CHANGELIST_OPTIONS}}
-            </select>
-        </div>
-        {{FILTER_INFO}}
-    </div>
-
-    <div class="batch-actions">
-        <span id="selectedCount" class="selected-count">已选 0 项</span>
-        <button id="revertSelectedButton" class="batch-button revert" title="恢复选中文件的本地修改（丢弃未提交的修改，不可撤销）" disabled>恢复选中</button>
-        <button id="deleteSelectedButton" class="batch-button delete" title="删除选中的文件（版本控制中的文件计划删除，未版本控制的文件移入回收站）" disabled>删除选中</button>
-        <span class="batch-separator"></span>
-        <input type="text" id="changelistNameInput" class="changelist-input" placeholder="Changelist名称">
-        <button id="setChangelistButton" class="batch-button" title="将选中的文件加入指定的 changelist（未版本控制的文件会被跳过）">加入Changelist</button>
-        <button id="removeChangelistButton" class="batch-button" title="将选中的文件移出所在 changelist">移出Changelist</button>
-    </div>
-
-    <div class="file-list-container">
-        <div class="file-list">
-            <div class="file-list-header">
-                <span class="checkbox-cell">
-                    <input type="checkbox" id="selectAll">
-                </span>
-                <span>文件名</span>
-                <span>路径</span>
-                <span class="file-status">状态</span>
-                <span class="file-action">操作</span>
+            <div id="files" role="group" aria-label="可提交的变更" tabindex="0"></div>
+            <div id="state" role="status">正在读取本地变更…</div>
+            <details id="commitPreview" hidden>
+                <summary></summary>
+                <pre></pre>
+            </details>
+            <section class="editor">
+                <div class="bar">
+                    <strong>提交信息</strong>
+                    <button id="prefix" aria-expanded="false">前缀</button>
+                    <button id="history" aria-expanded="false" title="回填最近的提交信息">
+                        <svg viewBox="0 0 16 16"><path d="M2 2v4h4M2 6a6 6 0 1 1 0 4M8 4v4l3 2"/></svg>历史
+                    </button>
+                    <button id="generate" disabled title="根据勾选的变更生成提交信息">
+                        <svg viewBox="0 0 16 16"><path d="M6 3Q6 9 1 9Q6 9 6 15Q6 9 11 9Q6 9 6 3M12 1V6M9.5 3.5H14.5"/></svg>AI 生成
+                    </button>
+                </div>
+                <div class="popup" id="prefixBox" hidden>
+                    <input id="prefixInput" list="prefixes" placeholder="日志前缀" aria-label="日志前缀"><datalist id="prefixes"></datalist>
+                    <button id="applyPrefix" class="primary">应用</button>
+                </div>
+                <div class="popup menu" id="messages" hidden></div>
+                <textarea id="message" placeholder="输入提交信息" aria-label="提交信息" spellcheck="false"></textarea>
+                <footer>
+                    <button class="primary" id="submit" title="提交 (Ctrl / ⌘ + Enter)" disabled>提交</button>
+                    <button id="cancel">取消</button>
+                    <span id="selection" role="status"></span>
+                </footer>
+            </section>
+        </aside>
+        <section id="preview">
+            <div class="bar">
+                <span id="filename">差异预览</span>
+                <span id="stats"></span>
+                <button id="compare" disabled title="在编辑器中左右对比 (Enter)">
+                    <svg viewBox="0 0 16 16"><path d="M1 2h14v12H1ZM8 2v12M3 8h3M10 8h3M11.5 6.5v3"/></svg>左右对比
+                </button>
             </div>
-            <div id="fileListContent">
-                {{FILE_LIST}}
-            </div>
-        </div>
-    </div>
-
-    <div class="commit-section">
-        <div class="prefix-section">
-            <div class="prefix-container">
-                <select id="prefixSelect">
-                    {{PREFIX_OPTIONS}}
-                </select>
-                <input type="text" id="prefixInput" class="prefix-input" placeholder="日志前缀" value="{{LATEST_PREFIX}}">
-                <button id="applyPrefixButton">应用前缀</button>
-            </div>
-        </div>
-        <textarea id="commitMessage" placeholder="请输入提交信息">{{LATEST_PREFIX}}</textarea>
-        <div class="button-container">
-            <button id="submitButton">提交</button>
-            <button id="generateAIButton">使用AI生成提交日志</button>
-        </div>
-    </div>
-
+            <div id="notice" hidden></div>
+            <div id="diff" tabindex="0" aria-label="工作副本差异"></div>
+        </section>
+    </main>
     <script src="{{SCRIPT_URI}}"></script>
 </body>
-</html> 
+</html>

@@ -38,12 +38,12 @@ export class SvnCheckoutConfigPanel {
       : undefined;
 
     // 如果已有面板存在，则显示它
-    if (SvnCheckoutConfigPanel.currentPanel) {
+    if (SvnCheckoutConfigPanel.currentPanel?._targetDirectory===targetDirectory) {
       SvnCheckoutConfigPanel.currentPanel._panel.reveal(column);
       return;
     }
 
-    // 否则，创建新面板
+    SvnCheckoutConfigPanel.currentPanel?.dispose();
     const panel = vscode.window.createWebviewPanel(
       SvnCheckoutConfigPanel.viewType,
       'SVN检出配置',
@@ -114,6 +114,7 @@ export class SvnCheckoutConfigPanel {
   /**
    * 测试SVN连接
    */
+  private connection?:AbortController;
   private async _testConnection(svnUrl: string, username?: string, password?: string) {
     // 发送测试开始消息
     this._panel.webview.postMessage({
@@ -123,7 +124,10 @@ export class SvnCheckoutConfigPanel {
     });
 
     try {
-      const result = await this._svnService.testConnection(svnUrl, username, password);
+      this.connection?.abort();
+      const controller=this.connection=new AbortController();
+      const result = await this._svnService.operations.testConnection(svnUrl, username, password,controller.signal);
+      if(controller.signal.aborted) return;
       
       this._panel.webview.postMessage({
         command: 'testResult',
@@ -182,7 +186,8 @@ export class SvnCheckoutConfigPanel {
    * 释放资源
    */
   public dispose() {
-    SvnCheckoutConfigPanel.currentPanel = undefined;
+    this.connection?.abort();
+    if(SvnCheckoutConfigPanel.currentPanel===this) SvnCheckoutConfigPanel.currentPanel = undefined;
 
     // 清理资源
     this._panel.dispose();

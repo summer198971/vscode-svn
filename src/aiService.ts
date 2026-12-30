@@ -1,10 +1,50 @@
+import { settings, namespace } from './extensionIdentity';
 import * as vscode from 'vscode';
 import * as https from 'https';
-import * as http from 'http'
+import * as http from 'http';
 
 /**
- * AI服务类，用于生成SVN提交日志
+ * 为每个文件预留名称和摘要空间，再按剩余长度分配差异正文。
  */
+export function budgetDiff(input: string, budget = 50000) {
+  if (input.length <= budget) return input;
+  const files = input.split(/(?=^文件: )/m).filter(Boolean);
+  const parts = files.map((file) => {
+    const newline = file.indexOf('\n');
+    return !file.startsWith('文件: ')
+      ? { header: '单文件差异', body: file }
+      : newline < 0
+        ? { header: file.slice(0, 120), body: file.slice(120) }
+        : { header: file.slice(0, newline), body: file.slice(newline + 1) };
+  });
+  const available = budget - parts.reduce((sum, item) => sum + item.header.length + 14, 0);
+  if (available < 0) {
+    const summary = parts.map((item) => item.header).join('\n');
+    if (summary.length + 30 > budget) throw new Error('文件清单超过模型容量，请分批选择');
+    return '[仅提供文件名，差异超过容量]\n' + summary;
+  }
+  let left = available;
+  const amounts = new Map<(typeof parts)[number], number>();
+  parts
+    .slice()
+    .sort((a, b) => a.body.length - b.body.length)
+    .forEach((item, i) => {
+      const n = Math.min(item.body.length, Math.floor(left / (parts.length - i)));
+      amounts.set(item, n);
+      left -= n;
+    });
+  return parts
+    .map((item) => {
+      const size = amounts.get(item)!;
+      return (
+        item.header +
+        '\n' +
+        (size ? item.body.slice(0, size) + (size < item.body.length ? '\n[已截断]' : '') : '[仅文件名]')
+      );
+    })
+    .join('\n\n');
+}
+
 export class AiService {
   private outputChannel: vscode.OutputChannel;
 
@@ -16,7 +56,7 @@ export class AiService {
    * 检查AI配置是否完整
    */
   private checkAiConfig(): { apiUrl: string; modelId: string; apiKey: string } | null {
-    const config = vscode.workspace.getConfiguration('vscode-svn');
+    const config = settings();
     const apiUrl = config.get<string>('aiApiUrl') || '';
     const modelId = config.get<string>('aiModelId') || '';
     const apiKey = config.get<string>('aiApiKey') || '';
@@ -35,11 +75,11 @@ export class AiService {
     // 使用更显眼的警告消息框，并提供更详细的说明
     const choice = await vscode.window.showWarningMessage(
       '🤖 AI功能需要配置\n\n' +
-      '要使用AI生成提交日志功能，需要先配置AI服务信息：\n' +
-      '• API访问地址\n' +
-      '• 模型ID\n' +
-      '• API密钥\n\n' +
-      '支持OpenAI、通义千问、文心一言等多种AI服务',
+        '要使用AI生成提交日志功能，需要先配置AI服务信息：\n' +
+        '• API访问地址\n' +
+        '• 模型ID\n' +
+        '• API密钥\n\n' +
+        '支持OpenAI、通义千问、文心一言等多种AI服务',
       { modal: true }, // 设置为模态对话框，更加显眼
       '🚀 立即配置',
       '📖 查看配置说明',
@@ -114,16 +154,13 @@ export class AiService {
     // 配置API密钥
     const apiKey = await vscode.window.showInputBox({
       title: '🔑 第3步：配置API密钥',
-      prompt: '请输入AI服务的API密钥（将安全保存到VSCode设置中）',
+      prompt: '请输入AI服务的API密钥（保存到 VS Code 用户设置中）',
       password: true,
       placeHolder: 'sk-... 或其他格式的API密钥',
       ignoreFocusOut: true,
       validateInput: (value) => {
         if (!value || value.trim() === '') {
           return 'API密钥不能为空';
-        }
-        if (value.length < 10) {
-          return 'API密钥长度似乎太短，请检查是否完整';
         }
         return null;
       }
@@ -135,12 +172,12 @@ export class AiService {
     }
 
     // 保存配置
-    const config = vscode.workspace.getConfiguration('vscode-svn');
+    const config = settings();
     try {
       await config.update('aiApiUrl', apiUrl, vscode.ConfigurationTarget.Global);
       await config.update('aiModelId', modelId, vscode.ConfigurationTarget.Global);
       await config.update('aiApiKey', apiKey, vscode.ConfigurationTarget.Global);
-      
+
       // 询问是否测试连接
       const testChoice = await vscode.window.showInformationMessage(
         '✅ AI配置已保存成功！\n\n是否要测试AI服务连接？',
@@ -156,7 +193,7 @@ export class AiService {
           return null;
         }
       }
-      
+
       return { apiUrl, modelId, apiKey };
     } catch (error: any) {
       vscode.window.showErrorMessage(`❌ 保存AI配置失败: ${error.message}`);
@@ -197,7 +234,7 @@ export class AiService {
 🔹 本地AI服务（如Ollama）
    • API地址: http://localhost:11434/v1/chat/completions
    • 模型ID: llama2 或其他本地模型名称
-   • API密钥: 可以为空或任意字符串
+   • API密钥: 当前配置要求填写非空字符串
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
@@ -208,11 +245,7 @@ export class AiService {
    • 本地服务需要确保服务已启动且可访问
 `;
 
-    await vscode.window.showInformationMessage(
-      configGuide,
-      { modal: true },
-      '✅ 我已了解'
-    );
+    await vscode.window.showInformationMessage(configGuide, { modal: true }, '✅ 我已了解');
   }
 
   /**
@@ -220,41 +253,44 @@ export class AiService {
    */
   private async testAiConnection(config: { apiUrl: string; modelId: string; apiKey: string }): Promise<boolean> {
     try {
-      return await vscode.window.withProgress({
-        location: vscode.ProgressLocation.Notification,
-        title: '🧪 正在测试AI服务连接...',
-        cancellable: false
-      }, async (progress) => {
-        progress.report({ increment: 50 });
-        
-        // 发送一个简单的测试请求
-        const testPrompt = '请回复"连接测试成功"';
-        const response = await this.callAiApi(testPrompt, config);
-        
-        progress.report({ increment: 50 });
-        
-        if (response && response.trim().length > 0) {
-          vscode.window.showInformationMessage(
-            `🎉 AI服务连接测试成功！\n\n测试响应: ${response.substring(0, 100)}${response.length > 100 ? '...' : ''}`,
-            { modal: true }
-          );
-          return true;
-        } else {
-          // 响应为空，询问是否重新配置
-          const choice = await vscode.window.showWarningMessage(
-            '⚠️ AI服务连接成功，但响应为空\n\n可能原因：\n• 模型ID不正确\n• API密钥权限不足\n• 服务配置有误',
-            { modal: true },
-            '🔧 重新配置',
-            '✅ 忽略继续'
-          );
-          
-          if (choice === '🔧 重新配置') {
-            await this.handleConfigurationRetry();
-            return false;
+      return await vscode.window.withProgress(
+        {
+          location: vscode.ProgressLocation.Notification,
+          title: '🧪 正在测试AI服务连接...',
+          cancellable: true
+        },
+        async (progress, token) => {
+          progress.report({ increment: 50 });
+
+          // 发送一个简单的测试请求
+          const testPrompt = '请回复"连接测试成功"';
+          const response = await this.callAiApi(testPrompt, config, token);
+
+          progress.report({ increment: 50 });
+
+          if (response && response.trim().length > 0) {
+            vscode.window.showInformationMessage(
+              `🎉 AI服务连接测试成功！\n\n测试响应: ${response.substring(0, 100)}${response.length > 100 ? '...' : ''}`,
+              { modal: true }
+            );
+            return true;
+          } else {
+            // 响应为空，询问是否重新配置
+            const choice = await vscode.window.showWarningMessage(
+              '⚠️ AI服务连接成功，但响应为空\n\n可能原因：\n• 模型ID不正确\n• API密钥权限不足\n• 服务配置有误',
+              { modal: true },
+              '🔧 重新配置',
+              '✅ 忽略继续'
+            );
+
+            if (choice === '🔧 重新配置') {
+              await this.handleConfigurationRetry();
+              return false;
+            }
+            return true;
           }
-          return true;
         }
-      });
+      );
     } catch (error: any) {
       // 测试失败，询问是否重新配置
       const choice = await vscode.window.showErrorMessage(
@@ -264,7 +300,7 @@ export class AiService {
         '📖 查看配置说明',
         '❌ 取消'
       );
-      
+
       if (choice === '🔧 重新配置') {
         await this.handleConfigurationRetry();
       } else if (choice === '📖 查看配置说明') {
@@ -297,19 +333,16 @@ export class AiService {
 
     if (retryChoice === '🚀 开始重新配置') {
       // 清除当前配置
-      const config = vscode.workspace.getConfiguration('vscode-svn');
+      const config = settings();
       try {
         await config.update('aiApiUrl', '', vscode.ConfigurationTarget.Global);
         await config.update('aiModelId', '', vscode.ConfigurationTarget.Global);
         await config.update('aiApiKey', '', vscode.ConfigurationTarget.Global);
-        
+
         // 重新开启配置引导
         const newConfig = await this.configureAI();
         if (newConfig) {
-          vscode.window.showInformationMessage(
-            '🎉 AI服务重新配置完成！',
-            { modal: true }
-          );
+          vscode.window.showInformationMessage('🎉 AI服务重新配置完成！', { modal: true });
         }
       } catch (error: any) {
         vscode.window.showErrorMessage(`❌ 清除配置失败: ${error.message}`);
@@ -322,17 +355,17 @@ export class AiService {
    * @param diffContent SVN差异内容
    * @returns 生成的提交日志
    */
-  public async generateCommitMessage(diffContent: string): Promise<string> {
+  public async generateCommitMessage(diffContent: string, history = false): Promise<string> {
     // 根据配置选择AI来源：editor=编辑器内置AI（Language Model API），custom=自定义API（默认）
-    const provider = vscode.workspace.getConfiguration('vscode-svn').get<string>('aiProvider', 'custom');
+    const provider = settings().get<string>('aiProvider', 'custom');
     if (provider === 'editor') {
-      return this.generateCommitMessageFromEditor(diffContent);
+      return this.generateCommitMessageFromEditor(diffContent, history);
     }
 
     try {
       // 检查配置
       let aiConfig = this.checkAiConfig();
-      
+
       // 如果配置不完整，引导用户配置
       if (!aiConfig) {
         aiConfig = await this.configureAI();
@@ -341,28 +374,10 @@ export class AiService {
         }
       }
 
-      // 准备发送给AI的提示
-      const prompt = this.preparePrompt(diffContent);
-      this.outputChannel.appendLine(`[generateCommitMessage] 使用AI服务: ${aiConfig.apiUrl}`);
-      this.outputChannel.appendLine(`[generateCommitMessage] 使用模型: ${aiConfig.modelId}`);
-      
-      // 显示进度提示
-      return await vscode.window.withProgress({
-        location: vscode.ProgressLocation.Notification,
-        title: '正在生成SVN提交日志...',
-        cancellable: false
-      }, async (progress) => {
-        progress.report({ increment: 30 });
-        
-        const response = await this.callAiApi(prompt, aiConfig!);
-        
-        progress.report({ increment: 70 });
-        
-        return response;
-      });
+      return await this.generateWithApi(diffContent, history, aiConfig);
     } catch (error: any) {
       this.outputChannel.appendLine(`[generateCommitMessage] AI调用失败: ${error.message}`);
-      
+
       // AI调用失败，询问是否重新配置
       const choice = await vscode.window.showErrorMessage(
         `❌ AI生成提交日志失败\n\n错误信息: ${error.message}\n\n可能原因：\n• AI服务配置错误\n• 网络连接问题\n• API配额不足\n• 模型不支持`,
@@ -371,39 +386,34 @@ export class AiService {
         '🔄 重试',
         '❌ 取消'
       );
-      
-      if (choice === '🔧 重新配置AI') {
-        await this.handleConfigurationRetry();
-        // 重新配置后，重新尝试生成（最多重试一次）
-        const newConfig = this.checkAiConfig();
-        if (newConfig) {
-          try {
-            const prompt = this.preparePrompt(diffContent);
-            return await this.callAiApi(prompt, newConfig);
-          } catch (retryError: any) {
-            vscode.window.showErrorMessage(`重试后仍然失败: ${retryError.message}`);
-            return '';
-          }
-        }
-      } else if (choice === '🔄 重试') {
-        // 直接重试一次
-        try {
-          const aiConfig = this.checkAiConfig();
-          if (aiConfig) {
-            const prompt = this.preparePrompt(diffContent);
-            return await this.callAiApi(prompt, aiConfig);
-          } else {
-            vscode.window.showErrorMessage('AI配置不完整，无法重试');
-            return '';
-          }
-        } catch (retryError: any) {
-          vscode.window.showErrorMessage(`重试失败: ${retryError.message}`);
-          return '';
-        }
+
+      if (choice !== '🔧 重新配置AI' && choice !== '🔄 重试') return '';
+      if (choice === '🔧 重新配置AI') await this.handleConfigurationRetry();
+      const config = this.checkAiConfig();
+      if (!config) return '';
+      try {
+        return await this.generateWithApi(diffContent, history, config);
+      } catch (retryError) {
+        vscode.window.showErrorMessage('重试失败 ' + retryError);
+        return '';
       }
-      
-      return '';
     }
+  }
+
+  private async generateWithApi(
+    diffContent: string,
+    history: boolean,
+    config: { apiUrl: string; modelId: string; apiKey: string }
+  ) {
+    const prompt = this.preparePrompt(diffContent, history);
+    return vscode.window.withProgress(
+      {
+        location: vscode.ProgressLocation.Notification,
+        title: history ? '正在分析历史差异' : '正在生成 SVN 提交日志',
+        cancellable: true
+      },
+      async (_, token) => this.callAiApi(prompt, config, token)
+    );
   }
 
   /**
@@ -412,22 +422,31 @@ export class AiService {
    * @param diffContent SVN差异内容
    * @returns 生成的提交日志
    */
-  private async generateCommitMessageFromEditor(diffContent: string): Promise<string> {
+  private async generateCommitMessageFromEditor(diffContent: string, history = false): Promise<string> {
     try {
       // 运行时特性检测：老版本编辑器可能没有 vscode.lm API
       const lm = (vscode as any).lm;
       if (!lm || typeof lm.selectChatModels !== 'function') {
-        throw new Error('当前编辑器不支持内置AI（缺少 Language Model API）。请将配置 vscode-svn.aiProvider 改回 custom 并配置API信息');
+        throw new Error(
+          '当前编辑器不支持内置AI（缺少 Language Model API）。请将配置 ' +
+            namespace +
+            '.aiProvider 改回 custom 并配置API信息'
+        );
       }
 
       const models = await lm.selectChatModels({});
       if (!models || models.length === 0) {
-        throw new Error('当前编辑器没有可用的内置AI模型。请确认已在编辑器中登录AI服务；或改回 custom 方式并配置API信息');
+        throw new Error(
+          '当前编辑器没有可用的内置AI模型。请确认已在编辑器中登录AI服务；或改回 custom 方式并配置API信息'
+        );
       }
 
       // 多个模型时让用户选择
-      let model = models[0];
-      if (models.length > 1) {
+      const preferred = settings().get<string>('editorModelId');
+      const configured = models.find((m: any) => m.id === preferred);
+      if (preferred && !configured) throw new Error('所选内置模型已不可用，请重新配置');
+      let model = configured || models[0];
+      if (!configured && models.length > 1) {
         const items: (vscode.QuickPickItem & { model: any })[] = models.map((m: any, index: number) => ({
           label: m.name || m.family || `模型${index + 1}`,
           description: `${m.vendor || ''} ${m.family || ''} ${m.id || ''}`.trim(),
@@ -442,53 +461,71 @@ export class AiService {
         model = picked.model;
       }
 
-      this.outputChannel.appendLine(`[generateCommitMessageFromEditor] 使用编辑器内置模型: ${model.family || model.name || 'unknown'}`);
+      this.outputChannel.appendLine(
+        `[generateCommitMessageFromEditor] 使用编辑器内置模型: ${model.family || model.name || 'unknown'}`
+      );
 
-      return await vscode.window.withProgress({
-        location: vscode.ProgressLocation.Notification,
-        title: '正在使用编辑器内置AI生成SVN提交日志...',
-        cancellable: true
-      }, async (progress, token) => {
-        progress.report({ increment: 20 });
+      return await vscode.window.withProgress(
+        {
+          location: vscode.ProgressLocation.Notification,
+          title: '正在使用编辑器内置AI生成SVN提交日志...',
+          cancellable: true
+        },
+        async (progress, token) => {
+          progress.report({ increment: 20 });
 
-        const prompt = this.preparePrompt(diffContent);
-        const messages = [vscode.LanguageModelChatMessage.User(prompt)];
-        const response = await model.sendRequest(messages, {}, token);
-
-        // 聚合流式返回的文本
-        let result = '';
-        let lastReport = 20;
-        for await (const chunk of response.text) {
-          result += chunk;
-          if (token.isCancellationRequested) {
-            break;
-          }
-          // 进度按内容长度缓慢推进，避免一直停在20%
-          if (result.length > lastReport * 40) {
-            lastReport = Math.min(90, lastReport + 10);
-            progress.report({ increment: 10 });
+          const prompt = this.preparePrompt(diffContent, history);
+          const messages = [vscode.LanguageModelChatMessage.User(prompt)];
+          const source = new vscode.CancellationTokenSource();
+          let timer: NodeJS.Timeout | undefined;
+          const listener = token.onCancellationRequested(() => source.cancel());
+          try {
+            const request = async () => {
+              if (token.isCancellationRequested) return '';
+              const response = await model.sendRequest(messages, {}, source.token);
+              let text = '';
+              for await (const chunk of response.text) {
+                if (source.token.isCancellationRequested) return '';
+                text += chunk;
+              }
+              return source.token.isCancellationRequested ? '' : text.trim();
+            };
+            return await Promise.race([
+              request(),
+              new Promise<string>((resolve, reject) => {
+                source.token.onCancellationRequested(() => resolve(''));
+                timer = setTimeout(() => {
+                  reject(new Error('模型请求超时'));
+                  source.cancel();
+                }, 60000);
+              })
+            ]);
+          } catch (error) {
+            if (token.isCancellationRequested) return '';
+            throw error;
+          } finally {
+            clearTimeout(timer);
+            listener.dispose();
+            source.dispose();
           }
         }
-
-        const trimmed = result.trim();
-        this.outputChannel.appendLine(`[generateCommitMessageFromEditor] 生成完成，内容长度: ${trimmed.length}`);
-        return trimmed;
-      });
+      );
     } catch (error: any) {
       this.outputChannel.appendLine(`[generateCommitMessageFromEditor] 失败: ${error.message}`);
-      vscode.window.showErrorMessage(
-        `使用编辑器内置AI生成提交日志失败: ${error.message}`,
-        '查看说明'
-      ).then(choice => {
-        if (choice === '查看说明') {
-          vscode.window.showInformationMessage(
-            '编辑器内置AI说明\n\n'
-            + '• 该方式通过编辑器的 Language Model API 调用编辑器自带的AI模型（如 Qoder 的通义千问），无需在插件中配置API地址和密钥\n'
-            + '• 需要编辑器版本支持且已登录编辑器内置的AI服务\n'
-            + '• 如不可用，可将设置 vscode-svn.aiProvider 改回 custom，使用自定义API配置'
-          );
-        }
-      });
+      vscode.window
+        .showErrorMessage(`使用编辑器内置AI生成提交日志失败: ${error.message}`, '查看说明')
+        .then((choice) => {
+          if (choice === '查看说明') {
+            vscode.window.showInformationMessage(
+              '编辑器内置AI说明\n\n' +
+                '• 该方式通过编辑器的 Language Model API 调用编辑器自带的AI模型（如 Qoder 的通义千问），无需在插件中配置API地址和密钥\n' +
+                '• 需要编辑器版本支持且已登录编辑器内置的AI服务\n' +
+                '• 如不可用，可将设置 ' +
+                namespace +
+                '.aiProvider 改回 custom，使用自定义API配置'
+            );
+          }
+        });
       return '';
     }
   }
@@ -498,18 +535,13 @@ export class AiService {
    * @param diffContent SVN差异内容
    * @returns 格式化的提示
    */
-  private preparePrompt(diffContent: string): string {
-    // 限制差异内容长度，避免超出AI模型限制
-    const maxDiffLength = 50000;
-    
-    this.outputChannel.appendLine(`[preparePrompt] 差异内容长度: ${diffContent.length}`);
-    
-    let truncatedDiff = diffContent;
-    if (diffContent.length > maxDiffLength) {
-      truncatedDiff = diffContent.substring(0, maxDiffLength) + '\n...(内容已截断，完整差异过长)';
-      this.outputChannel.appendLine(`[preparePrompt] 差异内容已截断到 ${maxDiffLength} 字符`);
-    }
-    
+  private preparePrompt(diffContent: string, history = false): string {
+    const truncatedDiff = budgetDiff(diffContent);
+    if (history)
+      return (
+        '请用中文分析这次已提交的 SVN 变更。按文件说明行为变化、影响和需要验证的风险。仅文件名和截断内容请明确注明，避免推断缺失部分。\n' +
+        truncatedDiff
+      );
     return `你是一个专业的SVN提交日志生成助手。请根据以下SVN差异内容，生成一个详细的提交日志。
 
 要求：
@@ -550,7 +582,8 @@ ${truncatedDiff}
       const url = new URL(apiUrl);
       const host = url.hostname.toLowerCase();
       const pathname = url.pathname.toLowerCase();
-      const isDashScopeHost = host.endsWith('dashscope.aliyuncs.com') || host.endsWith('dashscope-intl.aliyuncs.com');
+      const isDashScopeHost =
+        host.endsWith('dashscope.aliyuncs.com') || host.endsWith('dashscope-intl.aliyuncs.com');
       if (!isDashScopeHost) {
         return false;
       }
@@ -565,14 +598,18 @@ ${truncatedDiff}
     }
   }
 
-  private callAiApi(prompt: string, config: { apiUrl: string; modelId: string; apiKey: string }): Promise<string> {
+  private callAiApi(
+    prompt: string,
+    config: { apiUrl: string; modelId: string; apiKey: string },
+    token?: vscode.CancellationToken
+  ): Promise<string> {
     return new Promise((resolve, reject) => {
       // 解析URL，根据接口类型选择请求体格式
       const url = new URL(config.apiUrl);
       const isDashScopeNative = this.isDashScopeNativeApi(config.apiUrl);
 
       // 系统消息 / 用户消息
-      const systemPrompt = '你是一个专业的代码提交信息生成助手。请根据提供的代码差异生成简洁、准确的中文提交信息。';
+      const systemPrompt = '根据用户指定的用途，使用中文准确描述 SVN 变更。';
 
       // 构建请求体：
       // - DashScope 原生接口（/api/v1/services/aigc/text-generation/generation）使用 input.messages + parameters 格式
@@ -613,7 +650,7 @@ ${truncatedDiff}
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': `Bearer ${config.apiKey}`,
+          Authorization: `Bearer ${config.apiKey}`,
           'Content-Length': Buffer.byteLength(requestData)
         }
       };
@@ -621,23 +658,29 @@ ${truncatedDiff}
       const requestModule = url.protocol === 'https:' ? https : http;
       const req = requestModule.request(options, (res) => {
         let data = '';
-        
+
+        res.setEncoding('utf8');
+        res.on('error', reject);
         res.on('data', (chunk) => {
           data += chunk;
         });
-        
+
         res.on('end', () => {
           try {
             if (res.statusCode === 200) {
               const response = JSON.parse(data);
-              
+
               // 尝试解析不同格式的响应
               let content = '';
               if (response.choices && response.choices[0] && response.choices[0].message) {
                 // OpenAI Chat Completions 格式（OpenAI、百炼 compatible-mode、deepseek 等）
                 content = (response.choices[0].message.content || '').trim();
-              } else if (response.output && response.output.choices && response.output.choices[0] &&
-                         response.output.choices[0].message) {
+              } else if (
+                response.output &&
+                response.output.choices &&
+                response.output.choices[0] &&
+                response.output.choices[0].message
+              ) {
                 // DashScope 原生接口 + result_format=message 格式
                 content = (response.output.choices[0].message.content || '').trim();
               } else if (response.output && typeof response.output.text === 'string') {
@@ -645,21 +688,21 @@ ${truncatedDiff}
                 content = response.output.text.trim();
               } else if (response.result) {
                 // 其它可能的格式（如部分代理）
-                content = (typeof response.result === 'string' ? response.result : JSON.stringify(response.result)).trim();
+                content = (
+                  typeof response.result === 'string' ? response.result : JSON.stringify(response.result)
+                ).trim();
               } else {
                 throw new Error('无法解析AI响应格式');
               }
-              
+
               this.outputChannel.appendLine(`[callAiApi] AI响应成功，内容长度: ${content.length}`);
               resolve(content);
             } else {
               this.outputChannel.appendLine(`AI API调用失败 - 状态码: ${res.statusCode}`);
-              this.outputChannel.appendLine(`响应数据: ${data}`);
-              reject(new Error(`AI API调用失败: ${res.statusCode} - ${data}`));
+              reject(new Error(`AI API调用失败: ${res.statusCode}`));
             }
           } catch (error: any) {
             this.outputChannel.appendLine(`AI API响应解析失败: ${error.message}`);
-            this.outputChannel.appendLine(`响应数据: ${data}`);
             reject(new Error(`AI API响应解析失败: ${error.message}`));
           }
         });
@@ -670,8 +713,22 @@ ${truncatedDiff}
         reject(new Error(`AI API网络请求失败: ${error.message}`));
       });
 
+      const timer = setTimeout(() => req.destroy(new Error('模型请求超时')), 60000);
+      const cancel = () => {
+        resolve('');
+        req.destroy();
+      };
+      const listener = token?.onCancellationRequested(cancel);
+      req.once('close', () => {
+        clearTimeout(timer);
+        listener?.dispose();
+      });
+      if (token?.isCancellationRequested) {
+        cancel();
+        return;
+      }
       req.write(requestData);
       req.end();
     });
   }
-} 
+}
