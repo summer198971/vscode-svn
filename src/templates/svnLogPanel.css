@@ -136,10 +136,6 @@ body {
     color: var(--vscode-list-activeSelectionForeground);
 }
 
-.log-entry.newer-than-local {
-    border-left: 4px solid #ff9800; /* 保留左侧橙色边框标记 */
-}
-
 .local-revision-info {
     margin: 10px;
     padding: 5px 10px;

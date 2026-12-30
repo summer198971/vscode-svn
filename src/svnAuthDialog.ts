@@ -1,3 +1,4 @@
+import {escapeHtml} from './templateManager';
 import * as vscode from 'vscode';
 
 /**
@@ -86,7 +87,7 @@ export class SvnAuthDialog {
 
       return {
         username: username.trim(),
-        password: password.trim(),
+        password: password,
         saveCredentials: saveOption.save
       };
 
@@ -145,7 +146,7 @@ export class SvnAuthDialog {
       const [username, password] = authInfo.split(':');
       return {
         username: username.trim(),
-        password: password.trim()
+        password: password
       };
 
     } catch (error) {
@@ -213,17 +214,17 @@ export class SvnAuthDialog {
    * @param credentials 认证信息
    * @returns HTML字符串
    */
-  private static getAuthManagementHtml(credentials: Record<string, any>): string {
+  public static getAuthManagementHtml(credentials: Record<string, any>): string {
     const credentialsList = Object.entries(credentials).map(([url, cred]: [string, any]) => {
       return `
         <tr>
-          <td>${url}</td>
-          <td>${cred.username}</td>
+          <td>${escapeHtml(url)}</td>
+          <td>${escapeHtml(cred.username)}</td>
           <td>••••••••</td>
           <td>${new Date(cred.lastUsed).toLocaleString()}</td>
           <td>
-            <button onclick="testCredential('${url}')" class="button">测试</button>
-            <button onclick="deleteCredential('${url}')" class="button danger">删除</button>
+            <button data-url="${escapeHtml(url)}" onclick="testCredential(this.dataset.url)" class="button">测试</button>
+            <button data-url="${escapeHtml(url)}" onclick="deleteCredential(this.dataset.url)" class="button danger">删除</button>
           </td>
         </tr>
       `;
@@ -354,7 +355,14 @@ export class SvnAuthDialog {
     <script>
         const vscode = acquireVsCodeApi();
         
+        const result=document.createElement('p');
+        result.setAttribute('role','status');document.querySelector('.actions').after(result);
+        window.addEventListener('message',event=>{
+            const data=event.data;
+            if(data.command==='testResult') result.textContent=data.url+' '+data.message;
+        });
         function testCredential(url) {
+            result.textContent='正在测试 '+url;
             vscode.postMessage({
                 command: 'testCredential',
                 url: url

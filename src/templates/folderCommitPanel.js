@@ -7,11 +7,12 @@
     // 从状态中恢复或初始化
     const previousState = vscode.getState() || {
         selectedFiles: [],
-        enabledTypes: ['modified', 'added', 'deleted', 'unversioned', 'missing'],
+        enabledTypes: ['modified', 'added', 'deleted', 'unversioned', 'missing', 'conflict', 'unknown', 'obstructed', 'replaced'],
         selectedExtensions: [],
         selectedChangelist: ''
     };
 
+    let appliedPrefix=previousState.appliedPrefix ?? document.getElementById('prefixInput').value.trim();
     let selectedFiles = new Set(previousState.selectedFiles);
     let enabledTypes = new Set(previousState.enabledTypes);
     let selectedExtensions = new Set(previousState.selectedExtensions);
@@ -21,6 +22,7 @@
     // 保存状态的函数
     function saveState() {
         vscode.setState({
+            draft:document.getElementById('commitMessage').value, prefix:document.getElementById('prefixInput').value, appliedPrefix,
             selectedFiles: Array.from(selectedFiles),
             enabledTypes: Array.from(enabledTypes),
             selectedExtensions: Array.from(selectedExtensions),
@@ -44,7 +46,7 @@
     // 修改文件选择函数
     function toggleAllFiles(checked) {
         const visibleFiles = Array.from(document.querySelectorAll('.file-item'))
-            .filter(item => item.style.display !== 'none')
+            .filter(item => item.style.display !== 'none' && !item.querySelector('.file-checkbox').disabled)
             .map(item => item.getAttribute('data-path'));
         
         if (checked) {
@@ -246,7 +248,7 @@
                 '.' + fileName.split('.').pop().toLowerCase() :
                 '(无后缀)';
 
-            const typeMatch = enabledTypes.has(type);
+            const typeMatch = ['obstructed','unknown'].includes(type) || enabledTypes.has(type);
             const extensionMatch = selectedExtensions.size === 0 || selectedExtensions.has(ext);
             // changelist 筛选（issue #21）
             const itemChangelist = item.getAttribute('data-changelist');
@@ -271,8 +273,7 @@
             }
         });
 
-        updateSelectAllCheckbox();
-        updateSelectedCount();
+        updateCheckboxes();
     }
 
     function updateCheckboxes() {
@@ -289,7 +290,7 @@
 
     function updateSelectAllCheckbox() {
         const visibleFiles = Array.from(document.querySelectorAll('.file-item'))
-            .filter(item => item.style.display !== 'none')
+            .filter(item => item.style.display !== 'none' && !item.querySelector('.file-checkbox').disabled)
             .map(item => item.getAttribute('data-path'));
         
         const allChecked = visibleFiles.length > 0 && 
@@ -312,7 +313,7 @@
 
     function submitCommit() {
         const message = document.getElementById('commitMessage').value;
-        if (!message && !allowEmptyCommitMessage) {
+        if (!message.trim() && !allowEmptyCommitMessage) {
             vscode.postMessage({
                 command: 'showError',
                 text: '请输入提交信息'
@@ -337,7 +338,7 @@
     }
 
     function generateAILog() {
-        vscode.postMessage({ command: 'generateAILog' });
+        vscode.postMessage({ command: 'generateAILog',files:Array.from(selectedFiles),prefix:document.getElementById('prefixInput').value.trim(),draft:document.getElementById('commitMessage').value });
     }
 
     function applyPrefix() {
@@ -349,19 +350,18 @@
             });
             
             const message = document.getElementById('commitMessage');
-            const currentMessage = message.value.trim();
-            
-            const lines = currentMessage.split('\n');
-            const newMessage = prefix + '\n' + (lines.length > 1 ? lines.slice(1).join('\n') : currentMessage);
-            
-            message.value = newMessage;
+            const old=appliedPrefix+'\n';
+            const body=appliedPrefix && message.value.startsWith(old) ? message.value.slice(old.length) : message.value===appliedPrefix ? '' : message.value;
+            message.value=prefix+'\n'+body;
+            appliedPrefix=prefix;
+            saveState();
         }
     }
 
     function updateCommitMessage() {
         const prefix = document.getElementById('prefixSelect').value;
         if (prefix) {
-            document.getElementById('prefixInput').value = prefix;
+            document.getElementById('prefixInput').value = prefix;saveState();
         }
     }
 
@@ -418,6 +418,20 @@
     // 更新已选数量提示与批量按钮可用状态
     function updateSelectedCount() {
         const count = selectedFiles.size;
+        const preview=document.getElementById('commitPreview');
+        const rows=Array.from(document.querySelectorAll('.file-item'));
+        const chosen=rows.filter(item=>selectedFiles.has(item.dataset.path));
+        const parents=new Set();
+        for(const row of chosen) {
+            let name=row.dataset.path;
+            for(let i=Math.max(name.lastIndexOf('/'),name.lastIndexOf('\\'));i>0;i=Math.max(name.lastIndexOf('/'),name.lastIndexOf('\\'))) {
+                name=name.slice(0,i);parents.add(name);
+            }
+        }
+        const required=rows.filter(row=>!selectedFiles.has(row.dataset.path) && parents.has(row.dataset.path) && ['added','unversioned'].includes(row.dataset.type));
+        preview.querySelector('summary').textContent='提交清单 · 已选 '+count+' 项，必要父目录 '+required.length+' 项';
+        preview.querySelector('pre').textContent=[...required,...chosen].map(row=>row.dataset.name).join('\n');
+
         const countLabel = document.getElementById('selectedCount');
         const revertSelectedButton = document.getElementById('revertSelectedButton');
         const deleteSelectedButton = document.getElementById('deleteSelectedButton');
@@ -451,25 +465,22 @@
         if (extensionTagsContainer) {
             const selectedValues = Array.from(selectedExtensions);
             
-            // 生成标签HTML
-            const tagsHtml = Array.from(extensions.entries())
-                .sort(([a], [b]) => a.localeCompare(b)) // 按后缀名排序
-                .map(([ext, count]) => {
-                    const isSelected = selectedValues.includes(ext);
-                    const selectedClass = isSelected ? 'selected' : '';
-                    return `
-                        <div class="extension-tag ${selectedClass}" 
-                             data-extension="${ext}" 
-                             title="点击切换选择状态">
-                            ${ext}
-                            <span class="file-count">(${count})</span>
-                        </div>
-                    `;
-                })
-                .join('');
-            
-            extensionTagsContainer.innerHTML = tagsHtml;
-            
+            // 后缀也是文件名的一部分，保留引号、尖括号等字面字符。
+            extensionTagsContainer.replaceChildren();
+            for (const [ext,count] of Array.from(extensions).sort(([a],[b])=>a.localeCompare(b))) {
+                const tag=document.createElement('div');
+                tag.className='extension-tag';
+                tag.classList.toggle('selected',selectedValues.includes(ext));
+                tag.dataset.extension=ext;
+                tag.title='点击切换选择状态';
+                tag.textContent=ext+' ';
+                const badge=document.createElement('span');
+                badge.className='file-count';
+                badge.textContent='('+count+')';
+                tag.appendChild(badge);
+                extensionTagsContainer.appendChild(tag);
+            }
+
             // 为每个标签添加点击事件
             extensionTagsContainer.querySelectorAll('.extension-tag').forEach(tag => {
                 tag.addEventListener('click', () => {
@@ -493,10 +504,8 @@
         const extensionFilter = document.getElementById('extensionFilter');
         if (extensionFilter) {
             const selectedValues = Array.from(selectedExtensions);
-            extensionFilter.innerHTML = Array.from(extensions.keys())
-                .sort()
-                .map(ext => `<option value="${ext}" ${selectedValues.includes(ext) ? 'selected' : ''}>${ext}</option>`)
-                .join('');
+            extensionFilter.replaceChildren(...Array.from(extensions.keys()).sort()
+                .map(ext=>new Option(ext,ext,false,selectedValues.includes(ext))));
         }
     }
 
@@ -505,7 +514,10 @@
         const message = event.data;
         switch (message.command) {
             case 'setCommitMessage':
-                document.getElementById('commitMessage').value = message.message;
+                if(document.getElementById('commitMessage').value===message.draft) {
+                    document.getElementById('commitMessage').value=message.message;
+                    appliedPrefix=message.prefix;saveState();
+                }
                 break;
             case 'getSelectedFiles':
                 vscode.postMessage({
@@ -535,9 +547,16 @@
 
     // 页面加载完成后初始化
     document.addEventListener('DOMContentLoaded', () => {
+        for(const [id,key] of [['commitMessage','draft'],['prefixInput','prefix']]) {
+            const input=document.getElementById(id);
+            if(previousState[key]!==undefined) input.value=previousState[key];
+            input.addEventListener('input',saveState);
+        }
+        for(const type of ['conflict','replaced']) document.getElementById(type+'-checkbox').addEventListener('change',()=>toggleFileType(type));
+        for(const box of document.querySelectorAll('.checkbox-group input')) box.checked=enabledTypes.has(box.id.replace('-checkbox',''));
         // 清理已不在列表中的选中项（恢复/删除等操作后面板重建，路径可能已失效）
         const existingPaths = new Set(
-            Array.from(document.querySelectorAll('.file-item')).map(item => item.getAttribute('data-path'))
+            Array.from(document.querySelectorAll('.file-item')).filter(item=>!item.querySelector('.file-checkbox').disabled).map(item => item.getAttribute('data-path'))
         );
         Array.from(selectedFiles).forEach(path => {
             if (!existingPaths.has(path)) {

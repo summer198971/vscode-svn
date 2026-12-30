@@ -1,7 +1,9 @@
+import { settings, namespace } from './extensionIdentity';
+import { revisionInfo } from './svnHistory';
 import * as vscode from 'vscode';
 import * as path from 'path';
-import { SvnService } from './svnService';
-import { SvnDiffProvider } from './diffProvider';
+import { SvnService, validateMessage } from './svnService';
+import { registerDiffDocuments, SvnDiffProvider } from './diffProvider';
 import { SvnCommitPanel } from './commitPanel';
 import { SvnUpdatePanel } from './updatePanel';
 import { CommitLogStorage } from './commitLogStorage';
@@ -19,7 +21,13 @@ import { SvnConflictPanel } from './conflictPanel';
 // SVN服务实例
 let svnService: SvnService;
 let diffProvider: SvnDiffProvider;
-let logStorage: CommitLogStorage;
+let extensionContext:vscode.ExtensionContext;
+async function historyFor(target:string) {
+  const root=await svnService.workingCopyRoot(target);
+  if(!root) throw new Error('未找到工作副本');
+  const uuid=(await svnService.executeSvnCommand(['info','--show-item','repos-uuid','.'],root)).trim();
+  return new CommitLogStorage(extensionContext,root,uuid,vscode.workspace.getWorkspaceFolder(vscode.Uri.file(target))?.uri.fsPath);
+}
 let filterService: SvnFilterService;
 
 /**
@@ -54,19 +62,10 @@ async function uploadFileToSvn(filePath: string): Promise<void> {
       }
     }
     
-    // 获取文件状态
-    const status = await svnService.getFileStatus(filePath);
-    
-    // 如果文件未在版本控制下，先添加到SVN
-    if (status === '未版本控制') {
-      await svnService.addFile(filePath);
-      vscode.window.showInformationMessage(`文件已添加到SVN`);
-    }
-    
     // 提交文件
     const commitMessage = await vscode.window.showInputBox({
       prompt: '请输入提交信息',
-      placeHolder: '描述您所做的更改'
+      placeHolder: '描述您所做的更改',validateInput:validateMessage
     });
     
     if (commitMessage === undefined) {
@@ -74,8 +73,12 @@ async function uploadFileToSvn(filePath: string): Promise<void> {
       return;
     }
     
-    await svnService.commit(filePath, commitMessage);
-    vscode.window.showInformationMessage(`文件已成功上传到SVN`);
+    const history=await historyFor(filePath);
+    const result=await svnService.commit(filePath,commitMessage);
+    if(result.status==='committed') {
+      history.addLog(commitMessage,filePath);
+      vscode.window.showInformationMessage('已提交到 r'+result.revision);
+    } else vscode.window.showInformationMessage({cancelled:'已取消提交',conflict:'请先解决冲突',skipped:'已跳过提交',unchanged:'没有变更',updated:'仅更新，未提交'}[result.status]);
   } catch (error: any) {
     vscode.window.showErrorMessage(`SVN上传失败: ${error.message}`);
   }
@@ -115,32 +118,18 @@ async function uploadFolderToSvn(folderPath: string): Promise<void> {
 
     // 显示文件夹提交面板
     await SvnFolderCommitPanel.createOrShow(
-      vscode.extensions.getExtension('vscode-svn')?.extensionUri || vscode.Uri.file(__dirname),
+      extensionContext.extensionUri,
       folderPath,
       svnService,
       diffProvider,
-      logStorage
+      await historyFor(folderPath)
     );
   } catch (error: any) {
     vscode.window.showErrorMessage('上传文件夹到SVN失败: ' + error.message);
   }
 }
 
-// 新UI界面和用户交互的占位函数
-async function showFolderStatusUI(folderPath: string, fileStatuses: string[]): Promise<void> {
-  // 需要实现显示文件夹状态的UI界面
-  return Promise.resolve();
-}
-
-async function getUserCommitChoices(): Promise<{ selectedFiles: string[], commitMessage: string }> {
-  // 需要实现获取用户的文件选择和提交信息的功能
-  return Promise.resolve({ selectedFiles: [], commitMessage: '' });
-}
-
-/**
- * 提交文件到SVN（显示差异）
- * @param filePath 文件路径
- */
+// 打开提交面板时保持原工作副本状态
 async function commitFileWithDiff(filePath: string): Promise<void> {
   try {
     // 检查SVN是否已安装
@@ -169,30 +158,13 @@ async function commitFileWithDiff(filePath: string): Promise<void> {
       }
     }
     
-    // 获取文件状态
-    const status = await svnService.getFileStatus(filePath);
-    
-    // 如果文件未在版本控制下，先添加到SVN
-    if (status === '未版本控制') {
-      const addToSvn = await vscode.window.showQuickPick(['是', '否'], {
-        placeHolder: '文件未在SVN版本控制下，是否添加到SVN？'
-      });
-      
-      if (addToSvn === '是') {
-        await svnService.addFile(filePath);
-        vscode.window.showInformationMessage(`文件已添加到SVN`);
-      } else {
-        return;
-      }
-    }
-    
     // 显示提交面板
     await SvnCommitPanel.createOrShow(
-      vscode.extensions.getExtension('vscode-svn')?.extensionUri || vscode.Uri.file(__dirname),
+      extensionContext.extensionUri,
       filePath,
       svnService,
       diffProvider,
-      logStorage
+      await historyFor(filePath)
     );
   } catch (error: any) {
     vscode.window.showErrorMessage(`SVN操作失败: ${error.message}`);
@@ -297,32 +269,10 @@ async function updateFile(filePath: string): Promise<void> {
       }
     }
     
-    // 更新文件
-    await svnService.update(filePath);
-    vscode.window.showInformationMessage(`文件已成功更新`);
-    
-    // 刷新编辑器内容
-    const documents = vscode.workspace.textDocuments;
-    for (const doc of documents) {
-      if (doc.uri.fsPath === filePath) {
-        // 如果文件已打开，重新加载内容
-        const edit = new vscode.WorkspaceEdit();
-        const content = await vscode.workspace.fs.readFile(doc.uri);
-        const text = Buffer.from(content).toString('utf8');
-        
-        edit.replace(
-          doc.uri,
-          new vscode.Range(
-            new vscode.Position(0, 0),
-            doc.lineAt(doc.lineCount - 1).range.end
-          ),
-          text
-        );
-        
-        await vscode.workspace.applyEdit(edit);
-        break;
-      }
-    }
+    const result=await svnService.update(filePath);
+    const label={updated:'文件更新完成',skipped:'文件已跳过',cancelled:'已取消更新',conflict:'更新存在冲突，请检查文件'}[result.status];
+    if(result.status==='updated') vscode.window.showInformationMessage(label);
+    else vscode.window.showWarningMessage(label);
   } catch (error: any) {
     vscode.window.showErrorMessage(`SVN更新失败: ${error.message}`);
   }
@@ -362,7 +312,7 @@ async function updateDirectory(fsPath: string): Promise<void> {
     
     // 显示更新面板
     await SvnUpdatePanel.createOrShow(
-      vscode.extensions.getExtension('vscode-svn')?.extensionUri || vscode.Uri.file(__dirname),
+      extensionContext.extensionUri,
       fsPath,
       svnService
     );
@@ -407,7 +357,7 @@ async function revertFile(filePath: string): Promise<void> {
     const status = await svnService.getFileStatus(filePath);
     
     // 如果文件未修改，提示用户
-    if (status === '正常') {
+    if (status === '无修改') {
       vscode.window.showInformationMessage('文件未修改，无需恢复');
       return;
     }
@@ -516,7 +466,7 @@ async function viewSvnLog(fsPath: string): Promise<void> {
     }
     
     // 打开SVN日志面板
-    await SvnLogPanel.createOrShow(vscode.Uri.file(__dirname), fsPath, svnService);
+    await SvnLogPanel.createOrShow(extensionContext.extensionUri, fsPath, svnService);
   } catch (error: any) {
     vscode.window.showErrorMessage(`查看SVN日志失败: ${error.message}`);
   }
@@ -554,26 +504,11 @@ async function showLocalRevision(fsPath: string): Promise<void> {
       }
     }
     
-    // 获取SVN信息
-    try {
-      // 使用SVN info命令获取版本信息
-      const infoCommand = `info --xml "${fsPath}"`;
-      const infoXml = await svnService.executeSvnCommand(infoCommand, require('path').dirname(fsPath), false);
-      
-      // 从XML中提取版本号
-      const revisionMatch = /<commit\s+revision="([^"]+)">/.exec(infoXml) || 
-                           /<entry\s+[^>]*?revision="([^"]+)"/.exec(infoXml);
-      
-      if (revisionMatch && revisionMatch[1]) {
-        const localRevision = revisionMatch[1];
-        
-        // 显示本地版本号
-        vscode.window.showInformationMessage(`本地修订版本号: ${localRevision}`);
-      } else {
-        vscode.window.showInformationMessage('未能获取本地修订版本号');
-      }
-    } catch (error: any) {
-      vscode.window.showErrorMessage(`获取SVN信息失败: ${error.message}`);
+    const info=await revisionInfo(svnService,fsPath);
+    const label='本地基线 r'+info.base+'，最后修改 r'+info.changed;
+    if(await vscode.window.showInformationMessage(label,'查看远端版本')==='查看远端版本') {
+      const remote=await revisionInfo(svnService,fsPath,true);
+      vscode.window.showInformationMessage(label+'，远端 HEAD r'+remote.base+'，远端最后修改 r'+remote.changed);
     }
   } catch (error: any) {
     vscode.window.showErrorMessage(`SVN操作失败: ${error.message}`);
@@ -701,7 +636,7 @@ async function showAICacheStats(): Promise<void> {
 📅 最旧条目: ${stats.oldestEntry}
 📅 最新条目: ${stats.newestEntry}
 
-缓存位置: ~/.vscode-svn-ai-cache/
+缓存位置: ~/.${namespace}-ai-cache/
 过期时间: 30天`;
     
     const action = await vscode.window.showInformationMessage(
@@ -765,11 +700,23 @@ async function cleanExpiredAICache(): Promise<void> {
  */
 async function configureAI(): Promise<void> {
   try {
-    // 使用AI服务类的配置引导功能
+    const provider=await vscode.window.showQuickPick(['编辑器内置模型','自定义 API'],{placeHolder:'选择生成提交日志的方式'});
+    if(!provider) return;
+    const config=settings();
+    if(provider==='编辑器内置模型') {
+      const models=await (vscode as any).lm?.selectChatModels({});
+      if(!models?.length) {vscode.window.showWarningMessage('当前编辑器没有可用的内置模型');return;}
+      const picked=await vscode.window.showQuickPick(models.map((m:any)=>({label:m.name||m.id,description:m.id}))) as vscode.QuickPickItem|undefined;
+      if(!picked) return;
+      await config.update('editorModelId',picked.description,vscode.ConfigurationTarget.Global);
+      await config.update('aiProvider','editor',vscode.ConfigurationTarget.Global);
+      return;
+    }
     const aiService = new AiService();
     const result = await aiService.configureAI();
     
     if (result) {
+      await config.update('aiProvider','custom',vscode.ConfigurationTarget.Global);
       vscode.window.showInformationMessage(
         '🎉 AI服务配置完成！\n\n现在可以使用AI功能生成SVN提交日志了。',
         { modal: true }
@@ -808,7 +755,7 @@ async function checkoutFromSvn(folderUri?: vscode.Uri): Promise<void> {
 
     // 显示检出配置面板
     await SvnCheckoutConfigPanel.createOrShow(
-      vscode.extensions.getExtension('vscode-svn')?.extensionUri || vscode.Uri.file(__dirname),
+      extensionContext.extensionUri,
       targetDirectory,
       svnService
     );
@@ -1077,7 +1024,7 @@ async function scanAndResolveConflicts(folderUri?: vscode.Uri): Promise<void> {
 
     // 显示冲突处理面板
     await SvnConflictPanel.createOrShow(
-      vscode.extensions.getExtension('vscode-svn')?.extensionUri || vscode.Uri.file(__dirname),
+      extensionContext.extensionUri,
       folderPath,
       svnService
     );
@@ -1092,12 +1039,13 @@ export function activate(context: vscode.ExtensionContext) {
   // 初始化SVN服务
   svnService = new SvnService(context);
   diffProvider = new SvnDiffProvider(svnService);
-  logStorage = new CommitLogStorage(context);
+  registerDiffDocuments(context);
+  extensionContext=context;
   filterService = new SvnFilterService();
   // AI缓存服务使用单例模式，无需在此初始化
   
   // 注册上传文件命令
-  const uploadFileCommand = vscode.commands.registerCommand('vscode-svn.uploadFile', async (fileUri?: vscode.Uri) => {
+  const uploadFileCommand = vscode.commands.registerCommand(namespace+'.uploadFile', async (fileUri?: vscode.Uri) => {
     if (!fileUri) {
       // 如果没有通过右键菜单选择文件，则使用当前活动编辑器中的文件
       const activeEditor = vscode.window.activeTextEditor;
@@ -1118,7 +1066,7 @@ export function activate(context: vscode.ExtensionContext) {
   });
   
   // 注册上传文件夹命令
-  const uploadFolderCommand = vscode.commands.registerCommand('vscode-svn.uploadFolder', async (folderUri?: vscode.Uri) => {
+  const uploadFolderCommand = vscode.commands.registerCommand(namespace+'.uploadFolder', async (folderUri?: vscode.Uri) => {
     if (!folderUri) {
       // 如果没有通过右键菜单选择文件夹，则使用当前工作区文件夹
       if (vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders.length > 0) {
@@ -1138,7 +1086,7 @@ export function activate(context: vscode.ExtensionContext) {
   });
   
   // 注册提交文件命令（显示差异）
-  const commitFileCommand = vscode.commands.registerCommand('vscode-svn.commitFile', async (fileUri?: vscode.Uri) => {
+  const commitFileCommand = vscode.commands.registerCommand(namespace+'.commitFile', async (fileUri?: vscode.Uri) => {
     if (!fileUri) {
       // 如果没有通过右键菜单选择文件，则使用当前活动编辑器中的文件
       const activeEditor = vscode.window.activeTextEditor;
@@ -1159,17 +1107,17 @@ export function activate(context: vscode.ExtensionContext) {
   });
   
   // 注册设置SVN工作副本路径命令
-  const setSvnRootCommand = vscode.commands.registerCommand('vscode-svn.setSvnRoot', async (folderUri?: vscode.Uri) => {
+  const setSvnRootCommand = vscode.commands.registerCommand(namespace+'.setSvnRoot', async (folderUri?: vscode.Uri) => {
     await setSvnWorkingCopyRoot(folderUri);
   });
   
   // 注册清除SVN工作副本路径命令
-  const clearSvnRootCommand = vscode.commands.registerCommand('vscode-svn.clearSvnRoot', async () => {
+  const clearSvnRootCommand = vscode.commands.registerCommand(namespace+'.clearSvnRoot', async () => {
     await clearSvnWorkingCopyRoot();
   });
   
   // 注册更新文件命令
-  const updateFileCommand = vscode.commands.registerCommand('vscode-svn.updateFile', async (fileUri?: vscode.Uri) => {
+  const updateFileCommand = vscode.commands.registerCommand(namespace+'.updateFile', async (fileUri?: vscode.Uri) => {
     if (!fileUri) {
       // 如果没有通过右键菜单选择文件，则使用当前活动编辑器中的文件
       const activeEditor = vscode.window.activeTextEditor;
@@ -1190,7 +1138,7 @@ export function activate(context: vscode.ExtensionContext) {
   });
   
   // 注册更新目录命令
-  const updateDirectoryCommand = vscode.commands.registerCommand('vscode-svn.updateDirectory', async (folderUri?: vscode.Uri) => {
+  const updateDirectoryCommand = vscode.commands.registerCommand(namespace+'.updateDirectory', async (folderUri?: vscode.Uri) => {
     if (!folderUri) {
       // 如果没有通过右键菜单选择文件夹，则使用当前工作区文件夹
       if (vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders.length > 0) {
@@ -1210,25 +1158,25 @@ export function activate(context: vscode.ExtensionContext) {
   });
   
   // 注册更新工作区命令
-  const updateWorkspaceCommand = vscode.commands.registerCommand('vscode-svn.updateWorkspace', async () => {
+  const updateWorkspaceCommand = vscode.commands.registerCommand(namespace+'.updateWorkspace', async () => {
     if (!vscode.workspace.workspaceFolders || vscode.workspace.workspaceFolders.length === 0) {
       vscode.window.showErrorMessage('没有打开的工作区');
       return;
     }
     
-    // 使用第一个工作区文件夹
-    const workspaceFolder = vscode.workspace.workspaceFolders[0];
-    
-    if (workspaceFolder.uri.scheme !== 'file') {
-      vscode.window.showErrorMessage('只能更新本地工作区');
-      return;
-    }
-    
-    await updateDirectory(workspaceFolder.uri.fsPath);
+    const folders=vscode.workspace.workspaceFolders.filter(f=>f.uri.scheme==='file');
+    if(!folders.length) {vscode.window.showErrorMessage('没有可更新的本地工作区');return;}
+    if(folders.length===1) return updateDirectory(folders[0].uri.fsPath);
+    const active=vscode.window.activeTextEditor?.document.uri;
+    const current=active && vscode.workspace.getWorkspaceFolder(active);
+    const choices=folders.map(f=>({label:f===current?'当前目录 '+f.name:f.name,description:f.uri.fsPath,folders:[f]}));
+    const picked=await vscode.window.showQuickPick([...choices,{label:'全部工作区目录',description:'逐项更新',folders}],{placeHolder:'选择要更新的工作区目录'});
+    if(!picked) return;
+    for(const folder of picked.folders) await updateDirectory(folder.uri.fsPath);
   });
   
   // 注册恢复文件命令
-  const revertFileCommand = vscode.commands.registerCommand('vscode-svn.revertFile', async (fileUri?: vscode.Uri) => {
+  const revertFileCommand = vscode.commands.registerCommand(namespace+'.revertFile', async (fileUri?: vscode.Uri) => {
     if (!fileUri) {
       // 如果没有通过右键菜单选择文件，则使用当前活动编辑器中的文件
       const activeEditor = vscode.window.activeTextEditor;
@@ -1249,7 +1197,7 @@ export function activate(context: vscode.ExtensionContext) {
   });
 
   // 注册恢复文件夹命令
-  const revertFolderCommand = vscode.commands.registerCommand('vscode-svn.revertFolder', async (folderUri?: vscode.Uri) => {
+  const revertFolderCommand = vscode.commands.registerCommand(namespace+'.revertFolder', async (folderUri?: vscode.Uri) => {
     if (!folderUri) {
       // 如果没有通过右键菜单选择文件夹，则使用当前工作区文件夹
       if (vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders.length > 0) {
@@ -1269,7 +1217,7 @@ export function activate(context: vscode.ExtensionContext) {
   });
   
   // 注册查看SVN日志命令
-  const viewLogCommand = vscode.commands.registerCommand('vscode-svn.viewLog', async (fileUri?: vscode.Uri) => {
+  const viewLogCommand = vscode.commands.registerCommand(namespace+'.viewLog', async (fileUri?: vscode.Uri) => {
     if (!fileUri) {
       // 如果没有通过右键菜单选择文件，则使用当前活动编辑器中的文件
       const activeEditor = vscode.window.activeTextEditor;
@@ -1290,7 +1238,7 @@ export function activate(context: vscode.ExtensionContext) {
   });
   
   // 注册显示本地修订版本号命令
-  const showLocalRevisionCommand = vscode.commands.registerCommand('vscode-svn.showLocalRevision', async (fileUri?: vscode.Uri) => {
+  const showLocalRevisionCommand = vscode.commands.registerCommand(namespace+'.showLocalRevision', async (fileUri?: vscode.Uri) => {
     if (!fileUri) {
       // 如果没有通过右键菜单选择文件，则使用当前活动编辑器中的文件
       const activeEditor = vscode.window.activeTextEditor;
@@ -1311,56 +1259,56 @@ export function activate(context: vscode.ExtensionContext) {
   });
   
   // 注册配置过滤规则命令
-  const configureFilterCommand = vscode.commands.registerCommand('vscode-svn.configureFilter', async () => {
+  const configureFilterCommand = vscode.commands.registerCommand(namespace+'.configureFilter', async () => {
     await configureFilter();
   });
   
   // 注册显示过滤信息命令
-  const showFilterInfoCommand = vscode.commands.registerCommand('vscode-svn.showFilterInfo', async () => {
+  const showFilterInfoCommand = vscode.commands.registerCommand(namespace+'.showFilterInfo', async () => {
     await showFilterInfo();
   });
   
   // 注册显示AI缓存统计命令
-  const showAICacheStatsCommand = vscode.commands.registerCommand('vscode-svn.showAICacheStats', async () => {
+  const showAICacheStatsCommand = vscode.commands.registerCommand(namespace+'.showAICacheStats', async () => {
     await showAICacheStats();
   });
   
   // 注册清空AI缓存命令
-  const clearAICacheCommand = vscode.commands.registerCommand('vscode-svn.clearAICache', async () => {
+  const clearAICacheCommand = vscode.commands.registerCommand(namespace+'.clearAICache', async () => {
     await clearAICache();
   });
   
   // 注册清理过期AI缓存命令
-  const cleanExpiredAICacheCommand = vscode.commands.registerCommand('vscode-svn.cleanExpiredAICache', async () => {
+  const cleanExpiredAICacheCommand = vscode.commands.registerCommand(namespace+'.cleanExpiredAICache', async () => {
     await cleanExpiredAICache();
   });
   
   // 注册配置AI服务命令
-  const configureAICommand = vscode.commands.registerCommand('vscode-svn.configureAI', async () => {
+  const configureAICommand = vscode.commands.registerCommand(namespace+'.configureAI', async () => {
     await configureAI();
   });
   
   // 注册SVN检出命令
-  const checkoutCommand = vscode.commands.registerCommand('vscode-svn.checkout', async (folderUri?: vscode.Uri) => {
+  const checkoutCommand = vscode.commands.registerCommand(namespace+'.checkout', async (folderUri?: vscode.Uri) => {
     await checkoutFromSvn(folderUri);
   });
 
   // 认证管理命令
-  const manageCredentialsCommand = vscode.commands.registerCommand('vscode-svn.manageCredentials', async () => {
+  const manageCredentialsCommand = vscode.commands.registerCommand(namespace+'.manageCredentials', async () => {
     await manageCredentials(context);
   });
 
-  const clearCredentialsCommand = vscode.commands.registerCommand('vscode-svn.clearCredentials', async () => {
+  const clearCredentialsCommand = vscode.commands.registerCommand(namespace+'.clearCredentials', async () => {
     await clearCredentials(context);
   });
 
   // 注册扫描并解决冲突命令
-  const scanAndResolveConflictsCommand = vscode.commands.registerCommand('vscode-svn.scanAndResolveConflicts', async (folderUri?: vscode.Uri) => {
+  const scanAndResolveConflictsCommand = vscode.commands.registerCommand(namespace+'.scanAndResolveConflicts', async (folderUri?: vscode.Uri) => {
     await scanAndResolveConflicts(folderUri);
   });
 
   // 注册锁定文件命令
-  const lockFileCommand = vscode.commands.registerCommand('vscode-svn.lockFile', async (fileUri?: vscode.Uri) => {
+  const lockFileCommand = vscode.commands.registerCommand(namespace+'.lockFile', async (fileUri?: vscode.Uri) => {
     if (!fileUri) {
       const activeEditor = vscode.window.activeTextEditor;
       if (activeEditor) {
@@ -1378,7 +1326,7 @@ export function activate(context: vscode.ExtensionContext) {
   });
 
   // 注册解锁文件命令
-  const unlockFileCommand = vscode.commands.registerCommand('vscode-svn.unlockFile', async (fileUri?: vscode.Uri) => {
+  const unlockFileCommand = vscode.commands.registerCommand(namespace+'.unlockFile', async (fileUri?: vscode.Uri) => {
     if (!fileUri) {
       const activeEditor = vscode.window.activeTextEditor;
       if (activeEditor) {
@@ -1396,7 +1344,7 @@ export function activate(context: vscode.ExtensionContext) {
   });
 
   // 注册查看锁定信息命令
-  const showLockInfoCommand = vscode.commands.registerCommand('vscode-svn.showLockInfo', async (fileUri?: vscode.Uri) => {
+  const showLockInfoCommand = vscode.commands.registerCommand(namespace+'.showLockInfo', async (fileUri?: vscode.Uri) => {
     if (!fileUri) {
       const activeEditor = vscode.window.activeTextEditor;
       if (activeEditor) {
@@ -1461,7 +1409,8 @@ async function manageCredentials(context: vscode.ExtensionContext): Promise<void
       switch (message.command) {
         case 'testCredential':
           try {
-            const credential = credentials[message.url];
+            const credential = (await authService.getAllCredentials())[message.url];
+            if(!credential) throw new Error('认证信息已删除或过期');
             if (credential) {
               const result = await authService.validateCredential(
                 message.url,
@@ -1492,10 +1441,7 @@ async function manageCredentials(context: vscode.ExtensionContext): Promise<void
             vscode.window.showInformationMessage('认证信息已删除');
             // 刷新面板
             const updatedCredentials = await authService.getAllCredentials();
-            panel.webview.html = SvnAuthDialog.createAuthManagementPanel(
-              context.extensionUri,
-              updatedCredentials
-            ).webview.html;
+            panel.webview.html = SvnAuthDialog.getAuthManagementHtml(updatedCredentials);
           } catch (error: any) {
             vscode.window.showErrorMessage(`删除失败: ${error.message}`);
           }
@@ -1506,10 +1452,7 @@ async function manageCredentials(context: vscode.ExtensionContext): Promise<void
             await authService.clearAllCredentials();
             vscode.window.showInformationMessage('所有认证信息已清除');
             // 刷新面板
-            panel.webview.html = SvnAuthDialog.createAuthManagementPanel(
-              context.extensionUri,
-              {}
-            ).webview.html;
+            panel.webview.html = SvnAuthDialog.getAuthManagementHtml({});
           } catch (error: any) {
             vscode.window.showErrorMessage(`清除失败: ${error.message}`);
           }
@@ -1541,10 +1484,7 @@ async function manageCredentials(context: vscode.ExtensionContext): Promise<void
                 vscode.window.showInformationMessage('认证信息已保存');
                 // 刷新面板
                 const updatedCredentials = await authService.getAllCredentials();
-                panel.webview.html = SvnAuthDialog.createAuthManagementPanel(
-                  context.extensionUri,
-                  updatedCredentials
-                ).webview.html;
+                panel.webview.html = SvnAuthDialog.getAuthManagementHtml(updatedCredentials);
               } catch (error: any) {
                 vscode.window.showErrorMessage(`保存失败: ${error.message}`);
               }
@@ -1555,10 +1495,7 @@ async function manageCredentials(context: vscode.ExtensionContext): Promise<void
         case 'refreshCredentials':
           // 刷新认证信息列表
           const refreshedCredentials = await authService.getAllCredentials();
-          panel.webview.html = SvnAuthDialog.createAuthManagementPanel(
-            context.extensionUri,
-            refreshedCredentials
-          ).webview.html;
+          panel.webview.html = SvnAuthDialog.getAuthManagementHtml(refreshedCredentials);
           break;
       }
     });

@@ -1,7 +1,9 @@
+import {settings} from './extensionIdentity';
 import * as vscode from 'vscode';
 import * as path from 'path';
 import { SvnService } from './svnService';
 import { SvnDiffProvider } from './diffProvider';
+import { prepareDocuments } from './svnWorkspace';
 import { AiService } from './aiService';
 import { CommitLogStorage } from './commitLogStorage';
 
@@ -21,9 +23,8 @@ export class SvnCommitPanel {
   private hasChanges: boolean = false;
   private diffShown: boolean = false;
   private diffContent: string = '';
-  // 最近一次AI生成的提交日志，用于在收到前缀后应用，避免重复调用AI
-  private lastGeneratedMessage: string = '';
-
+  private generating=false;
+  private submitting=false;
   private constructor(
     panel: vscode.WebviewPanel,
     extensionUri: vscode.Uri,
@@ -40,8 +41,7 @@ export class SvnCommitPanel {
     this.logStorage = logStorage;
     this.aiService = new AiService();
 
-    // 设置WebView内容
-    this.updatePanelContent();
+
 
     // 当面板关闭时清理资源
     this.panel.onDidDispose(() => this.dispose(), null, this.disposables);
@@ -127,24 +127,17 @@ export class SvnCommitPanel {
   /**
    * 使用AI生成提交日志
    */
-  private async generateCommitMessage() {
+  private async generateCommitMessage(prefix='',draft='') {
+    if(this.generating) return;
+    this.generating=true;
     try {
-      if (!this.diffContent) {
-        this.diffContent = await this.diffProvider.getDiff(this.filePath);
-      }
-      const commitMessage = await this.aiService.generateCommitMessage(this.diffContent);
-      if (commitMessage) {
-        this.lastGeneratedMessage = commitMessage;
-        // 获取当前前缀输入框的值
-        this.panel.webview.postMessage({
-          command: 'getCurrentPrefix'
-        });
-        
-        // 前缀处理将在接收到前缀后通过消息处理
-      }
-    } catch (error: any) {
-      vscode.window.showErrorMessage(`生成提交日志失败: ${error.message}`);
-    }
+      if(!await prepareDocuments([this.filePath],false)) return;
+      this.diffContent=await this.diffProvider.getDiff(this.filePath);
+      if(!this.diffContent.trim()) {vscode.window.showInformationMessage('没有可用于生成日志的差异');return;}
+      const text=await this.aiService.generateCommitMessage(this.diffContent);
+      if(text.trim()) await this.panel.webview.postMessage({command:'updateCommitMessage',message:await this.applyPrefix(prefix,text),prefix,draft});
+    } catch(error) {vscode.window.showErrorMessage('生成提交日志失败 '+error);}
+    finally {this.generating=false;this.panel.webview.postMessage({command:'generationEnded'});}
   }
 
   /**
@@ -155,8 +148,10 @@ export class SvnCommitPanel {
 
     try {
       // 检查文件是否有修改
-      const status = await this.svnService.getFileStatus(this.filePath);
-      this.hasChanges = status !== '无修改';
+      const dirty = vscode.workspace.textDocuments.some(d=>d.isDirty && d.uri.scheme==='file' && d.uri.fsPath===this.filePath);
+      const diskStatus = await this.svnService.getFileStatus(this.filePath);
+      const status = dirty && diskStatus==='无修改' ? '有未保存的修改，提交前会提示保存' : diskStatus;
+      this.hasChanges = !['无修改','冲突','未知状态','类型变更','已忽略'].includes(status);
       const statusMessage = this.getStatusMessage(status);
       
       // 更新提交面板
@@ -167,7 +162,7 @@ export class SvnCommitPanel {
       webview.html = this.getHtmlForWebview(`
         <div class="error-message">
           <h3>检查文件状态失败</h3>
-          <p>原因: ${error.message}</p>
+          <p>原因: ${this.escapeHtml(error.message)}</p>
           <p>您仍然可以继续提交文件。</p>
         </div>
       `);
@@ -187,7 +182,7 @@ export class SvnCommitPanel {
       return `
         <div class="history-log" onclick="selectLog(${index})">
           <div class="log-time">${formattedDate}</div>
-          <div class="log-message">${log.message}</div>
+          <div class="log-message">${this.escapeHtml(log.message)}</div>
         </div>
       `;
     }).join('');
@@ -380,7 +375,7 @@ export class SvnCommitPanel {
       <div class="container">
         <div class="left-panel">
           <div class="diff-container">
-            <div class="file-info">${this.filePath}</div>
+            <div class="file-info">${this.escapeHtml(this.filePath)}</div>
             <div class="status-message">${statusMessage}</div>
             <div class="diff-actions">
               <button id="show-side-by-side-diff-button">显示左右对比视图</button>
@@ -438,6 +433,13 @@ export class SvnCommitPanel {
           const prefixSelect = document.getElementById('prefix-select');
           const applyPrefixButton = document.getElementById('apply-prefix-button');
           
+          const saved=vscode.getState() || {};
+          let appliedPrefix=saved.appliedPrefix || '';
+          commitMessage.value=saved.draft || '';
+          if(saved.prefix!==undefined) prefixInput.value=saved.prefix;
+          const save=()=>vscode.setState({appliedPrefix,draft:commitMessage.value,prefix:prefixInput.value});
+          commitMessage.addEventListener('input',save);
+          prefixInput.addEventListener('input',save);
           // 提交按钮点击事件
           commitButton.addEventListener('click', () => {
             const message = commitMessage.value.trim();
@@ -473,7 +475,7 @@ export class SvnCommitPanel {
               generateMessageButton.disabled = true;
               generateMessageButton.textContent = '正在生成提交日志...';
               vscode.postMessage({
-                command: 'generateCommitMessage'
+                command: 'generateCommitMessage',prefix:prefixInput.value.trim(),draft:commitMessage.value
               });
             });
           }
@@ -482,6 +484,7 @@ export class SvnCommitPanel {
           prefixSelect.addEventListener('change', () => {
             if (prefixSelect.value) {
               prefixInput.value = prefixSelect.value;
+              save();
             }
           });
 
@@ -495,13 +498,10 @@ export class SvnCommitPanel {
                 prefix: prefix
               });
               
-              const currentMessage = commitMessage.value.trim();
-              
-              // 检查当前日志是否已有前缀
-              const lines = currentMessage.split('\\n');
-              const newMessage = prefix + '\\n' + (lines.length > 1 ? lines.slice(1).join('\\n') : currentMessage);
-              
-              commitMessage.value = newMessage;
+              const old=appliedPrefix+'\\n';
+              const body=appliedPrefix && commitMessage.value.startsWith(old) ? commitMessage.value.slice(old.length) : commitMessage.value;
+              commitMessage.value=prefix+'\\n'+body;
+              appliedPrefix=prefix;save();
             }
           });
           
@@ -519,29 +519,13 @@ export class SvnCommitPanel {
             
             switch (message.command) {
               case 'updateCommitMessage':
-                commitMessage.value = message.message;
-                if (generateMessageButton) {
-                  generateMessageButton.disabled = false;
-                  generateMessageButton.innerHTML = \`
-                    <svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
-                      <path d="M12 2L2 7L12 12L22 7L12 2Z" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-                      <path d="M2 17L12 22L22 17" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-                      <path d="M2 12L12 17L22 12" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-                    </svg>
-                    使用AI生成提交日志
-                  \`;
+                if(message.draft===undefined || message.draft===commitMessage.value) {
+                  commitMessage.value=message.message;appliedPrefix=message.prefix||'';save();
                 }
                 break;
-              case 'getCurrentPrefix':
-                // 返回当前前缀给扩展
-                vscode.postMessage({
-                  command: 'applyPrefixToMessage',
-                  prefix: prefixInput.value.trim()
-                });
-                break;
-              case 'savePrefix':
-                // 保存前缀到历史记录
-                this.logStorage.addPrefix(message.prefix);
+              case 'generationEnded':
+                generateMessageButton.disabled=false;
+                generateMessageButton.textContent='使用AI生成提交日志';
                 break;
             }
           });
@@ -562,7 +546,7 @@ export class SvnCommitPanel {
     }
 
     // 确保内容是有效的UTF-8字符串
-    const processedContent = this.ensureUtf8Content(content);
+    const processedContent = content;
 
     return processedContent.split('\n').map(line => {
       // 转义HTML特殊字符，防止XSS攻击
@@ -584,79 +568,6 @@ export class SvnCommitPanel {
     }).join('');
   }
 
-  /**
-   * 确保内容是有效的UTF-8编码
-   * @param content 原始内容
-   * @returns 处理后的UTF-8内容
-   */
-  private ensureUtf8Content(content: string): string {
-    try {
-      // 检查是否包含乱码字符
-      if (content.includes('\uFFFD') || this.hasGarbledCharacters(content)) {
-        // 尝试重新编码
-        return this.fixContentEncoding(content);
-      }
-      return content;
-    } catch (error) {
-      console.warn('编码处理失败，使用原内容:', error);
-      return content;
-    }
-  }
-
-  /**
-   * 检测是否包含乱码字符
-   * @param content 内容
-   * @returns 是否包含乱码
-   */
-  private hasGarbledCharacters(content: string): boolean {
-    // 检测常见乱码模式
-    const garbledPatterns = [
-      /[\u00C0-\u00FF]{2,}/,  // 连续的扩展ASCII字符
-      /\?{3,}/,              // 连续的问号（可能是编码错误导致的）
-      /[\u0080-\u00FF]{3,}/  // 连续的高位字符
-    ];
-    
-    return garbledPatterns.some(pattern => pattern.test(content));
-  }
-
-  /**
-   * 修复内容编码问题
-   * @param content 有问题的内容
-   * @returns 修复后的内容
-   */
-  private fixContentEncoding(content: string): string {
-    try {
-      // 尝试将内容重新编码
-      const buffer = Buffer.from(content, 'latin1');
-      
-      // 尝试常见的中文编码
-      const encodings = ['utf8', 'gbk', 'gb2312', 'big5'];
-      
-      for (const encoding of encodings) {
-        try {
-          const decoded = buffer.toString(encoding as BufferEncoding);
-          
-          // 检查解码结果是否包含中文字符且没有乱码
-          if (/[\u4e00-\u9fff]/.test(decoded) && !decoded.includes('\uFFFD')) {
-            return decoded;
-          }
-        } catch {
-          continue;
-        }
-      }
-      
-      // 如果所有编码都失败，返回原内容
-      return content;
-    } catch (error) {
-      return content;
-    }
-  }
-
-  /**
-   * 转义HTML特殊字符
-   * @param text 原始文本
-   * @returns 转义后的文本
-   */
   private escapeHtml(text: string): string {
     return text
       .replace(/&/g, '&amp;')
@@ -670,52 +581,28 @@ export class SvnCommitPanel {
    * 是否允许空提交信息（读取配置 vscode-svn.allowEmptyCommitMessage）
    */
   private get allowEmptyCommitMessage(): boolean {
-    return vscode.workspace.getConfiguration('vscode-svn').get<boolean>('allowEmptyCommitMessage', false);
+    return settings().get<boolean>('allowEmptyCommitMessage', false);
   }
 
   /**
    * 提交文件
    * @param message 提交信息
    */
-  private async commitFile(message: string) {
+  private async commitFile(message:string) {
+    if(this.submitting) return;
+    this.submitting=true;
     try {
-      if (!message.trim() && !this.allowEmptyCommitMessage) {
-        vscode.window.showErrorMessage('请输入提交信息');
-        return;
-      }
-
-      // 如果文件没有修改，不允许提交
-      if (!this.hasChanges) {
-        vscode.window.showInformationMessage('文件没有修改，无需提交');
+      const result=await this.svnService.commit(this.filePath,message);
+      if(result.status==='committed') {
+        this.logStorage.addLog(message,this.filePath);
+        vscode.window.showInformationMessage('已提交到 r'+result.revision);
         this.panel.dispose();
-        return;
+      } else {
+        vscode.window.showInformationMessage({conflict:'请先解决冲突',updated:'仅更新，未提交',cancelled:'已取消提交',skipped:'已跳过提交',unchanged:'没有变更'}[result.status]);
+        await this.refreshPanel();
       }
-
-      // 提交文件
-      await this.svnService.commit(this.filePath, message);
-      this.logStorage.addLog(message, this.filePath);
-      vscode.window.showInformationMessage(`文件已成功提交到SVN`);
-      this.panel.dispose();
-    } catch (error: any) {
-      // 如果提交失败，尝试使用另一种方法
-      try {
-        // 获取文件状态
-        const status = await this.svnService.getFileStatus(this.filePath);
-        
-        // 如果文件未在版本控制下，先添加到SVN
-        if (status === '未版本控制') {
-          await this.svnService.addFile(this.filePath);
-        }
-        
-        // 再次尝试提交
-        await this.svnService.commit(this.filePath, message);
-        this.logStorage.addLog(message, this.filePath);
-        vscode.window.showInformationMessage(`文件已成功提交到SVN`);
-        this.panel.dispose();
-      } catch (fallbackError: any) {
-        vscode.window.showErrorMessage(`SVN提交失败: ${error.message}`);
-      }
-    }
+    } catch(error) {vscode.window.showErrorMessage('提交失败 '+error);}
+    finally {this.submitting=false;}
   }
 
   private getStatusMessage(status: string): string {
@@ -780,23 +667,11 @@ export class SvnCommitPanel {
           await this.showSideBySideDiff();
           break;
         case 'generateCommitMessage':
-          await this.generateCommitMessage();
+          await this.generateCommitMessage(message.prefix,message.draft);
           break;
         case 'selectHistoryLog':
           await this.selectHistoryLog(message.logId);
           break;
-        case 'applyPrefixToMessage': {
-          // 收到前缀后，应用到已生成的AI消息（不重复调用AI）
-          if (this.lastGeneratedMessage) {
-            const messageWithPrefix = await this.applyPrefix(message.prefix, this.lastGeneratedMessage);
-            this.lastGeneratedMessage = '';
-            this.panel.webview.postMessage({
-              command: 'updateCommitMessage',
-              message: messageWithPrefix
-            });
-          }
-          break;
-        }
         case 'savePrefix':
           // 保存前缀到历史记录
           this.logStorage.addPrefix(message.prefix);
@@ -810,7 +685,6 @@ export class SvnCommitPanel {
     // 重新获取差异内容
     this.diffContent = '';
     this.diffShown = false;
-    await this.updatePanelContent();
     await this.showDiffView();
   }
 

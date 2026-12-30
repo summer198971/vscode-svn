@@ -367,7 +367,7 @@
 
             // 如果有冲突文件数据，显示列表
             try {
-                const files = JSON.parse('{{conflictFiles}}' || '[]');
+                const files = {{conflictFiles}};
                 if (files.length > 0) {
                     conflictFiles = files;
                     renderConflictList();
@@ -496,26 +496,23 @@
                                          file.conflictType === 'tree' ? '树冲突' : '属性冲突';
                 const conflictTypeClass = file.conflictType === 'text' ? 'conflict-type-text' : 'conflict-type-tree';
                 
-                item.innerHTML = `
-                    <div class="conflict-item-header">
-                        <div>
-                            <span class="conflict-file-name">${index + 1}️⃣ ${getFileName(file.displayName)}</span>
-                            <span class="conflict-type ${conflictTypeClass}">⚠️ ${conflictTypeText}</span>
-                        </div>
-                    </div>
-                    <div class="conflict-path">${file.displayName}</div>
-                    <div class="conflict-actions">
-                        ${file.conflictType === 'text' ? `
-                            <button class="button" onclick="viewDiff('${file.path}')">查看对比</button>
-                            <button class="button" onclick="resolveConflict('${file.path}', 'mine')">使用本地版本</button>
-                            <button class="button" onclick="resolveConflict('${file.path}', 'theirs')">使用服务器版本</button>
-                        ` : `
-                            <button class="button" onclick="viewDiff('${file.path}')">查看详情</button>
-                            <button class="button" onclick="markResolved('${file.path}')">标记已解决</button>
-                        `}
-                    </div>
-                `;
-                
+                const name=document.createElement('div');
+                name.className='conflict-path';
+                name.textContent=file.displayName+' · '+conflictTypeText;
+                item.appendChild(name);
+                const actions=document.createElement('div');
+                actions.className='conflict-actions';
+                item.appendChild(actions);
+                function button(label,click){
+                    const element=document.createElement('button');
+                    element.className='button';element.textContent=label;element.onclick=click;actions.appendChild(element);
+                }
+                if(file.conflictType==='text') {
+                    button('编辑合并结果',()=>viewDiff(file.path));
+                    button('保留当前合并结果',()=>markResolved(file.path));
+                    button('使用本地版本',()=>resolveConflict(file.path,'mine'));
+                    button('使用服务器版本',()=>resolveConflict(file.path,'theirs'));
+                } else button('手动处理后标记已解决',()=>markResolved(file.path));
                 list.appendChild(item);
             });
             
@@ -577,15 +574,8 @@
         }
 
         // 取消扫描
-        function cancelScan() {
-            // 可以添加取消逻辑
-            showListState();
-        }
-
-        // 取消解决
-        function cancelResolve() {
-            showListState();
-        }
+        function cancelScan() {vscode.postMessage({command:'cancel'});}
+        function cancelResolve() {vscode.postMessage({command:'cancel'});}
 
         // 添加解决中的文件
         function addResolvingFile(filePath) {

@@ -1,3 +1,4 @@
+import {settings} from './extensionIdentity';
 import * as vscode from 'vscode';
 import * as path from 'path';
 import { minimatch } from 'minimatch';
@@ -15,7 +16,7 @@ export class SvnFilterService {
    * @returns 是否应该被排除
    */
   public shouldExcludeFile(filePath: string, basePath?: string): boolean {
-    const config = vscode.workspace.getConfiguration('vscode-svn');
+    const config = settings();
     const excludeFiles = config.get<string[]>('excludeFiles', []);
     const excludeFolders = config.get<string[]>('excludeFolders', []);
     
@@ -32,6 +33,7 @@ export class SvnFilterService {
     
     // 检查路径中是否包含被排除的文件夹
     const pathParts = relativePath.split(path.sep);
+    if (pathParts.includes('.svn-logs') || pathParts.includes('.svn')) return true;
     for (const part of pathParts) {
       if (excludeFolders.includes(part)) {
         return true;
@@ -48,7 +50,7 @@ export class SvnFilterService {
    * @returns 是否应该被排除
    */
   public shouldExcludeFolder(folderPath: string, basePath?: string): boolean {
-    const config = vscode.workspace.getConfiguration('vscode-svn');
+    const config = settings();
     const excludeFolders = config.get<string[]>('excludeFolders', []);
     
     // 获取文件夹名和相对路径
@@ -62,6 +64,7 @@ export class SvnFilterService {
     
     // 检查相对路径中是否包含被排除的文件夹
     const pathParts = relativePath.split(path.sep);
+    if (pathParts.includes('.svn-logs') || pathParts.includes('.svn')) return true;
     for (const part of pathParts) {
       if (excludeFolders.includes(part)) {
         return true;
@@ -100,7 +103,7 @@ export class SvnFilterService {
   private matchPattern(text: string, pattern: string): boolean {
     try {
       // 使用minimatch进行glob模式匹配
-      return minimatch(text, pattern, { 
+      return minimatch(text.split(path.sep).join('/'), pattern.split(path.sep).join('/'), {
         matchBase: true,  // 允许基础名称匹配
         dot: true,        // 匹配以.开头的文件
         nocase: process.platform === 'win32'  // Windows下忽略大小写
@@ -116,7 +119,7 @@ export class SvnFilterService {
    * @returns 排除配置对象
    */
   public getExcludeConfig(): { files: string[], folders: string[] } {
-    const config = vscode.workspace.getConfiguration('vscode-svn');
+    const config = settings();
     return {
       files: config.get<string[]>('excludeFiles', []),
       folders: config.get<string[]>('excludeFolders', [])
@@ -129,7 +132,7 @@ export class SvnFilterService {
    * @param folders 排除的文件夹列表
    */
   public async updateExcludeConfig(files: string[], folders: string[]): Promise<void> {
-    const config = vscode.workspace.getConfiguration('vscode-svn');
+    const config = settings();
     await config.update('excludeFiles', files, vscode.ConfigurationTarget.Workspace);
     await config.update('excludeFolders', folders, vscode.ConfigurationTarget.Workspace);
   }

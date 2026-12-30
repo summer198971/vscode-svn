@@ -1,3 +1,4 @@
+import {settings,namespace} from './extensionIdentity';
 import * as vscode from 'vscode';
 import * as crypto from 'crypto';
 import * as fs from 'fs';
@@ -21,7 +22,7 @@ interface AICacheEntry {
  * 用于管理AI分析结果的本地缓存，减少API调用费用
  */
 export class AiCacheService {
-    private static readonly CACHE_DIR = path.join(os.homedir(), '.vscode-svn-ai-cache');
+    private static readonly CACHE_DIR = path.join(os.homedir(), '.'+namespace+'-ai-cache');
     private static readonly CACHE_FILE = path.join(AiCacheService.CACHE_DIR, 'ai-analysis-cache.json');
     private static readonly MAX_CACHE_SIZE = 1000; // 最大缓存条目数
     private static readonly CACHE_EXPIRY_DAYS = 30; // 缓存过期天数
@@ -141,23 +142,12 @@ export class AiCacheService {
      * 生成缓存ID
      * 基于修订版本、文件差异内容生成唯一标识
      */
-    public generateCacheId(revision: string, filesDiffs: string[]): string {
-        try {
-            // 将所有文件差异内容合并并排序，确保相同内容生成相同ID
-            const sortedDiffs = filesDiffs.slice().sort();
-            const combinedContent = `${revision}|${sortedDiffs.join('|||')}`;
-            
-            // 使用SHA-256生成哈希
-            const hash = crypto.createHash('sha256').update(combinedContent, 'utf8').digest('hex');
-            
-            this.outputChannel.appendLine(`生成缓存ID: ${hash.substring(0, 16)}... (修订版本: ${revision}, 文件数: ${filesDiffs.length})`);
-            
-            return hash;
-        } catch (error: any) {
-            this.outputChannel.appendLine(`生成缓存ID失败: ${error.message}`);
-            // 如果生成失败，返回一个基于时间戳的临时ID
-            return `temp_${Date.now()}_${Math.random().toString(36).substring(2)}`;
-        }
+    public generateCacheId(revision:string,filesDiffs:string[],repository='',scope:string[]=[],purpose='历史差异') {
+        const config=settings();
+        const provider=config.get('aiProvider','custom');
+        const model=String(provider)==='editor'?config.get('editorModelId'):config.get('aiModelId');
+        const key=['提示词第二版',repository,revision,provider,model,config.get('aiApiUrl'),purpose,scope.slice().sort(),filesDiffs.slice().sort()];
+        return crypto.createHash('sha256').update(JSON.stringify(key)).digest('hex');
     }
 
     /**
@@ -236,7 +226,7 @@ export class AiCacheService {
                 filesHash: filesHash,
                 analysisResult: analysisResult,
                 timestamp: Date.now(),
-                aiModel: 'ai' // 简化为通用标识
+                aiModel: settings().get<string>('aiProvider')==='editor' ? settings().get('editorModelId','') : settings().get('aiModelId','')
             };
             
             this.cache.set(cacheId, entry);

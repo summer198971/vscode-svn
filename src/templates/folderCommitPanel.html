@@ -8,6 +8,8 @@
 <body>
     <div class="filter-section">
         <div class="checkbox-group">
+            <label><input type="checkbox" id="conflict-checkbox" checked>冲突</label>
+            <label><input type="checkbox" id="replaced-checkbox" checked>已替换</label>
             <label>
                 <input type="checkbox" id="modified-checkbox" checked>
                 已修改
@@ -86,6 +88,7 @@
             </div>
         </div>
         <textarea id="commitMessage" placeholder="请输入提交信息">{{LATEST_PREFIX}}</textarea>
+        <details id="commitPreview"><summary>提交清单</summary><pre style="max-height:120px;overflow:auto;white-space:pre-wrap"></pre></details>
         <div class="button-container">
             <button id="submitButton">提交</button>
             <button id="generateAIButton">使用AI生成提交日志</button>
