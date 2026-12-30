@@ -11,6 +11,12 @@ let choice;
 const channel = { show() {}, clear() {}, appendLine() {}, dispose() {} };
 const vscode = {
   commands: {},
+  RelativePattern: class {
+    constructor(base, pattern) {
+      this.baseUri = base;
+      this.pattern = pattern;
+    }
+  },
   ViewColumn: { One: 1, Beside: 2 },
   lm: {},
   ProgressLocation: { Notification: 1 },
@@ -48,7 +54,9 @@ const vscode = {
   workspace: {
     getConfiguration: () => ({
       get: (name, fallback) =>
-        settings[name] ?? manifest.contributes.configuration.properties['vscode-svn.' + name]?.default ?? fallback
+        settings[name] ??
+        manifest.contributes.configuration.properties['vscode-svn.' + name]?.default ??
+        fallback
     }),
     textDocuments: [],
     fs: { stat: async (u) => ({ type: fs.statSync(u.fsPath).isDirectory() ? 2 : 1 }) }
@@ -62,12 +70,10 @@ Module._load = function (name, ...args) {
 };
 const { SvnService } = require('../out/svnService');
 const { SvnFolderCommitPanel } = require('../out/folderCommitPanel');
-const { SvnFilterService } = require('../out/filterService');
 const modules = Object.assign(
   {},
   ...[
     'aiService',
-    'commitPanel',
     'svnAuthService',
     'svnLogPanel',
     'aiCacheService',
@@ -104,28 +110,74 @@ function fixture(t) {
   };
   run('svnadmin', 'create', repo);
   run('svn', 'checkout', pathToFileURL(repo).href, wc);
-  for (const f of ['a.txt', 'b.txt', 'cost$2.txt', 'cost.txt', 'hello@2.txt', '-a a.txt', 'note.log']) write(f);
+  for (const f of ['a.txt', 'b.txt', 'cost$2.txt', 'cost.txt', 'hello@2.txt', '-a a.txt', 'note.log'])
+    write(f);
   svn('add', '--force', '.');
   svn('commit', '-m', '初始版本');
   svn('update');
   run('svn', 'checkout', pathToFileURL(repo).href, peer);
   const service = new SvnService();
   const saved = [];
-  let closed = false;
-  const panel = Object.assign(Object.create(SvnFolderCommitPanel.prototype), {
-    _panel: {
-      dispose() {
-        closed = true;
-      },
-      webview: { postMessage() {} }
-    },
-    folderPath: wc,
-    svnService: service,
-    filterService: new SvnFilterService(),
-    logStorage: { addLog: (m) => saved.push(m) },
-    outputChannel: channel,
-    _update: async () => panel._updateFileStatuses()
+  const logStorage = new modules.CommitLogStorage({ globalStoragePath: base }, wc, '测试仓库');
+  const addLog = logStorage.addLog.bind(logStorage);
+  logStorage.addLog = (message, target) => {
+    saved.push(message);
+    addLog(message, target);
+  };
+  const panels = new Map();
+  t.after(() => {
+    for (const panel of panels.values()) panel.dispose();
   });
+  async function openCommitPanel(singleFile, folder = singleFile ? path.dirname(singleFile) : wc) {
+    const original = vscode.window.createWebviewPanel;
+    const target = singleFile ?? folder;
+    let created = false;
+    vscode.window.createWebviewPanel = () => {
+      let onDispose;
+      const posted = [];
+      const panel = {
+        posted,
+        closed: false,
+        reveal() {},
+        onDidDispose(fn) {
+          onDispose = fn;
+        },
+        dispose() {
+          if (panel.closed) return;
+          panel.closed = true;
+          panels.delete(target);
+          onDispose();
+        },
+        webview: {
+          onDidReceiveMessage(fn) {
+            panel.receive = fn;
+          },
+          postMessage(message) {
+            posted.push(message);
+          }
+        },
+        changes: () => posted.filter((m) => m.command === 'changes').at(-1)
+      };
+      panels.set(target, panel);
+      created = true;
+      return panel;
+    };
+    try {
+      await SvnFolderCommitPanel.createOrShow(
+        vscode.Uri.file(path.join(__dirname, '..')),
+        folder,
+        service,
+        new modules.SvnDiffProvider(service),
+        logStorage,
+        singleFile
+      );
+      const panel = panels.get(target);
+      if (created) await panel.receive({ command: 'ready' });
+      return panel;
+    } finally {
+      vscode.window.createWebviewPanel = original;
+    }
+  }
   return {
     wc,
     base,
@@ -136,9 +188,9 @@ function fixture(t) {
     run,
     service,
     peer,
-    panel,
+    openCommitPanel,
+    logStorage,
     saved,
-    closed: () => closed,
     head: () => +run('svnlook', 'youngest', repo),
     changes: () => run('svnlook', 'changed', repo)
   };
@@ -146,6 +198,7 @@ function fixture(t) {
 
 module.exports = {
   ...modules,
+  SvnFolderCommitPanel,
   fixture,
   settings,
   vscode,

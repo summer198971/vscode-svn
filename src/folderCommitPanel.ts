@@ -1,612 +1,454 @@
-import {settings} from './extensionIdentity';
-import {prepareDocuments} from './svnWorkspace';
 import * as vscode from 'vscode';
-import { SvnService } from './svnService';
-import { SvnDiffProvider } from './diffProvider';
-import { CommitLogStorage } from './commitLogStorage';
-import { SvnFilterService } from './filterService';
-import { escapeHtml, TemplateManager } from './templateManager';
-import { ParsedStatusFile as FileStatus, statusLabel } from './svnStatusParser';
 import * as path from 'path';
+import { promises as fs } from 'fs';
+import { randomBytes } from 'crypto';
 import { AiService } from './aiService';
+import { CommitLogStorage } from './commitLogStorage';
+import { mapLimited, SvnDiffProvider } from './diffProvider';
+import { namespace, settings } from './extensionIdentity';
+import { inside } from './svnArgs';
+import { ignoreChanges } from './svnIgnore';
+import { SvnLogPanel } from './svnLogPanel';
+import { SvnService } from './svnService';
+import { ParsedStatusFile, statusLabel } from './svnStatusParser';
+import { prepareDocuments } from './svnWorkspace';
+import { TemplateManager } from './templateManager';
 
+type FileStatus = ParsedStatusFile & {
+  label: string;
+  propertyOnly: boolean;
+  dirty: boolean;
+  commitName: string;
+};
+interface PanelMessage {
+  command: string;
+  file?: string;
+  files?: string[];
+  message?: string;
+  draft?: string;
+  prefix?: string;
+  request?: number;
+  version?: number;
+}
+const blocked = (file: ParsedStatusFile) => ['conflict', 'obstructed', 'unknown'].includes(file.type);
+
+/** 单文件和目录共享清单、预览和提交校验，每个目标独立保留草稿。 */
 export class SvnFolderCommitPanel {
-    public static currentPanel: SvnFolderCommitPanel | undefined;
-    private readonly _panel: vscode.WebviewPanel;
-    private _disposables: vscode.Disposable[] = [];
-    private _fileStatuses: FileStatus[] = [];
-    private readonly aiService: AiService;
-    private outputChannel: vscode.OutputChannel;
-    private readonly filterService: SvnFilterService;
-    private readonly templateManager: TemplateManager;
-    private _filterStats: { totalFiles: number, filteredFiles: number, excludedFiles: number } = { totalFiles: 0, filteredFiles: 0, excludedFiles: 0 };
+  private static readonly panels = new Map<string, SvnFolderCommitPanel>();
+  private readonly disposables: vscode.Disposable[] = [];
+  private readonly undoIgnore = new Map<string, string>();
+  private files: FileStatus[] = [];
+  private busy = false;
+  private disposed = false;
+  private refreshPending = false;
+  private version = 0;
+  private refreshing = Promise.resolve();
+  private ai?: AiService;
 
-    private constructor(
-        panel: vscode.WebviewPanel,
-        private readonly extensionUri: vscode.Uri,
-        private readonly folderPath: string,
-        private readonly svnService: SvnService,
-        private readonly diffProvider: SvnDiffProvider,
-        private readonly logStorage: CommitLogStorage
+  private constructor(
+    private readonly panel: vscode.WebviewPanel,
+    private readonly folderPath: string,
+    private readonly svnService: SvnService,
+    private readonly diffProvider: SvnDiffProvider,
+    private readonly logStorage: CommitLogStorage,
+    private readonly singleFile?: string
+  ) {
+    panel.onDidDispose(
+      () => {
+        this.disposed = true;
+        SvnFolderCommitPanel.panels.delete(this.target);
+        this.disposables.forEach((disposable) => disposable.dispose());
+      },
+      undefined,
+      this.disposables
+    );
+    panel.webview.onDidReceiveMessage(
+      (message) =>
+        this.receive(message).catch((error) => {
+          vscode.window.showErrorMessage('SVN 操作失败，' + error.message);
+        }),
+      undefined,
+      this.disposables
+    );
+  }
+
+  private get target() {
+    return this.singleFile ?? this.folderPath;
+  }
+
+  public static async createOrShow(
+    extensionUri: vscode.Uri,
+    folderPath: string,
+    svnService: SvnService,
+    diffProvider: SvnDiffProvider,
+    logStorage: CommitLogStorage,
+    singleFile?: string
+  ) {
+    const target = singleFile ?? folderPath;
+    const existing = this.panels.get(target);
+    if (existing) {
+      existing.panel.reveal();
+      return existing.refresh();
+    }
+    const panel = vscode.window.createWebviewPanel(
+      'svnFolderCommit',
+      'SVN 提交 · ' + path.basename(target),
+      vscode.window.activeTextEditor?.viewColumn ?? vscode.ViewColumn.One,
+      { enableScripts: true, retainContextWhenHidden: true, localResourceRoots: [] }
+    );
+    const instance = new SvnFolderCommitPanel(
+      panel,
+      folderPath,
+      svnService,
+      diffProvider,
+      logStorage,
+      singleFile
+    );
+    this.panels.set(target, instance);
+    try {
+      const nonce = randomBytes(16).toString('hex');
+      const html = await new TemplateManager(extensionUri).loadInlineTemplate('folderCommitPanel', {
+        NONCE: nonce
+      });
+      if (!instance.disposed) panel.webview.html = html.replace('<script>', '<script nonce="' + nonce + '">');
+    } catch (error) {
+      panel.dispose();
+      throw error;
+    }
+  }
+
+  public static async refreshFor(file: string) {
+    await Promise.all(
+      Array.from(this.panels.values(), (instance) => {
+        if (inside(instance.target, file) || inside(file, instance.target)) return instance.refresh();
+      })
+    );
+  }
+
+  private post(command: string, data: object = {}) {
+    if (!this.disposed) void this.panel.webview.postMessage({ command, ...data });
+  }
+
+  private refresh() {
+    this.refreshing = this.refreshing.then(async () => {
+      if (this.disposed) return;
+      if (this.busy) {
+        this.refreshPending = true;
+        return;
+      }
+      this.refreshPending = false;
+      this.post('loading');
+      try {
+        const { files, excluded, requiredParents } = await this.readChanges();
+        this.files = files;
+        this.post('changes', {
+          files,
+          excluded,
+          requiredParents,
+          target: this.target,
+          single: !!this.singleFile,
+          version: ++this.version,
+          allowEmpty: settings().get('allowEmptyCommitMessage', false),
+          prefixes: this.logStorage.getPrefixes(),
+          history: this.logStorage.getLogs().map((log) => log.message),
+          undo: Object.fromEntries(this.undoIgnore)
+        });
+      } catch (error) {
+        this.files = [];
+        this.post('failed', { error: String(error) });
+      }
+    });
+    return this.refreshing;
+  }
+
+  private async readChanges() {
+    const root = await this.svnService.workingCopyRoot(this.target);
+    if (!root) throw new Error('目标不在工作副本中');
+    if (!inside(root, this.folderPath)) throw new Error('目标不属于当前工作副本');
+    // 受控目录下的单文件直接查询节点，在未受控目录中则沿用清单的忽略规则。
+    let scope = path.resolve(this.folderPath);
+    const parents: string[] = [];
+    while (
+      path.relative(root, scope) &&
+      ['未版本控制', '已添加'].includes(await this.svnService.getFileStatus(scope))
     ) {
-        this._panel = panel;
-        this.aiService = new AiService();
-        this.filterService = new SvnFilterService();
-        this.templateManager = new TemplateManager(extensionUri);
-        this.outputChannel = vscode.window.createOutputChannel('SVN 文件夹提交');
-        
-        this._update();
-
-        this._panel.onDidDispose(() => this.dispose(), null, this._disposables);
-        this._setupMessageHandlers();
+      parents.unshift(scope);
+      scope = path.dirname(scope);
     }
-
-    public static async createOrShow(
-        extensionUri: vscode.Uri,
-        folderPath: string,
-        svnService: SvnService,
-        diffProvider: SvnDiffProvider,
-        logStorage: CommitLogStorage
+    const entries =
+      this.singleFile && !parents.length
+        ? await this.svnService.status(this.singleFile)
+        : await this.svnService.candidates(this.target);
+    const dirty = new Set(
+      vscode.workspace.textDocuments
+        .filter((doc) => doc.isDirty && doc.uri.scheme === 'file')
+        .map((doc) => doc.uri.fsPath)
+    );
+    // 仅编辑器有改动时，保存后必须仍是当前受控文件的修改，不能转为新增或删除。
+    if (
+      this.singleFile &&
+      !entries.length &&
+      dirty.has(this.singleFile) &&
+      (await this.svnService.getFileStatus(this.singleFile)) === '无修改'
     ) {
-        const column = vscode.window.activeTextEditor
-            ? vscode.window.activeTextEditor.viewColumn
-            : undefined;
+      entries.push({
+        path: this.singleFile,
+        displayName: path.basename(this.singleFile),
+        type: 'modified',
+        status: 'M',
+        item: 'modified',
+        props: 'none',
+        treeConflicted: false
+      });
+    }
+    const excludedParent = parents.some(
+      (dir) => dir !== this.target && this.svnService.filterService.shouldExcludeFile(dir, root)
+    );
+    const visible = excludedParent ? [] : await this.svnService.filterCandidates(entries, root);
+    const showMissing = settings().get('showMissingFiles', true);
+    const selected = visible.filter(
+      (file) =>
+        (!this.singleFile || file.path === this.singleFile) && (showMissing || file.type !== 'missing')
+    );
+    const retained = await ignoreChanges(
+      this.svnService,
+      selected.filter((file) => file.type === 'deleted'),
+      root
+    );
+    // 打开新目录内部或单文件时，实际提交还需登记面板范围之外的新增父目录。
+    const requiredParents = parents
+      .filter((file) => !selected.some((entry) => entry.path === file))
+      .map((file) => ({ path: file, commitName: path.relative(scope, file) }));
+    const files = await mapLimited(selected, async (file): Promise<FileStatus> => {
+      const propertyOnly = file.item === 'normal' && file.props === 'modified';
+      const directory =
+        file.directory ??
+        (propertyOnly || ['added', 'replaced'].includes(file.type)
+          ? await fs.lstat(file.path).then(
+              (stat) => stat.isDirectory(),
+              () => false
+            )
+          : false);
+      const unsaved = dirty.has(file.path);
+      const label = retained.has(file.path) ? '停止托管' : statusLabel(file);
+      return {
+        ...file,
+        directory,
+        propertyOnly,
+        dirty: unsaved,
+        label: label + (unsaved ? ' · 未保存' : ''),
+        displayName: this.singleFile ? path.basename(file.path) : file.displayName,
+        commitName: path.relative(scope, file.path) || '.'
+      };
+    });
+    return { files, excluded: entries.length - files.length, requiredParents };
+  }
 
-        // 检查是否已存在面板
-        if (SvnFolderCommitPanel.currentPanel) {
-            // 比较文件夹路径，如果不同则关闭旧面板
-            if (SvnFolderCommitPanel.currentPanel.folderPath !== folderPath) {
-                console.log(`文件夹路径不同，关闭旧面板: ${SvnFolderCommitPanel.currentPanel.folderPath} -> ${folderPath}`);
-                SvnFolderCommitPanel.currentPanel.dispose();
-                // 注意：dispose() 方法会将 currentPanel 设置为 undefined
-            } else {
-                // 相同路径，直接显示现有面板
-                SvnFolderCommitPanel.currentPanel._panel.reveal(column);
-                return;
-            }
+  private async commit(entries: FileStatus[], message: string) {
+    const result = await this.svnService.commitFiles(
+      entries.map((file) => file.path),
+      message,
+      this.folderPath,
+      entries,
+      !!this.singleFile
+    );
+    if (result.status === 'committed') {
+      this.logStorage.addLog(message, this.target);
+      this.post('committed');
+      vscode.window.showInformationMessage('已提交到 r' + result.revision);
+      this.panel.dispose();
+      SvnLogPanel.invalidate();
+      return;
+    }
+    const labels = {
+      conflict: '请先解决冲突',
+      skipped: '已跳过提交',
+      updated: '仅更新，未提交',
+      cancelled: '已取消提交',
+      unchanged: '没有变更'
+    };
+    vscode.window.showInformationMessage(labels[result.status]);
+  }
+
+  private async generate(entries: FileStatus[], { draft, prefix }: PanelMessage) {
+    if (
+      !(await prepareDocuments(
+        entries.map((file) => file.path),
+        false
+      ))
+    )
+      return;
+    // 保存后可能与基线一致，也可能在面板打开期间被忽略，重新核对后再交给模型。
+    const current = new Map((await this.readChanges()).files.map((file) => [file.path, file]));
+    const selected = entries.map((file) => {
+      const now = current.get(file.path);
+      if (!now || blocked(now) || now.type !== file.type) {
+        this.refreshPending = true;
+        throw new Error('所选变更已失效，请重新确认后再生成日志');
+      }
+      return now;
+    });
+    const diffs = await this.diffProvider.collectDiffs(selected, this.folderPath);
+    this.ai ??= new AiService();
+    const message = await this.ai.generateCommitMessage(diffs.join('\n\n'));
+    if (!this.refreshPending && message.trim()) this.post('generated', { message, draft, prefix });
+  }
+
+  private async changeFiles(command: string, entries: FileStatus[]) {
+    if (command === 'setChangelist' || command === 'removeChangelist') {
+      const eligible = entries
+        .filter(
+          (file) =>
+            !file.directory && file.type !== 'unversioned' && (command === 'setChangelist' || file.changelist)
+        )
+        .map((file) => file.path);
+      if (!eligible.length) throw new Error('请选择已托管的文件');
+      if (command === 'setChangelist') {
+        const name = (await vscode.window.showInputBox({ prompt: '变更列表名称' }))?.trim();
+        if (name) await this.svnService.setChangelist(eligible, name);
+      } else {
+        await this.svnService.removeFromChangelist(eligible);
+      }
+      return;
+    }
+    const revert = command === 'revertFiles';
+    const eligible = entries.filter((file) =>
+      revert
+        ? ['modified', 'deleted', 'missing'].includes(file.type)
+        : !file.directory && !['deleted', 'missing'].includes(file.type)
+    );
+    if (!eligible.length) return;
+    const action = revert ? '确定恢复' : '确定删除';
+    const detail = revert
+      ? '丢弃本地修改，此操作不可撤销。'
+      : '已托管的文件将从本地删除并安排从仓库删除，未托管的文件移入回收站。';
+    const choice = await vscode.window.showWarningMessage(
+      action + ' ' + eligible.length + ' 项吗？',
+      { modal: true, detail: eligible.map((file) => file.displayName).join('\n') + '\n' + detail },
+      action
+    );
+    if (choice !== action) return;
+    const paths = eligible.map((file) => file.path);
+    if (!(await prepareDocuments(paths, false))) return;
+    // 确认对话框期间可能发生替换，禁止将文件操作扩展到意外出现的目录。
+    const current = new Map((await this.readChanges()).files.map((file) => [file.path, file]));
+    for (const file of eligible) {
+      const now = current.get(file.path);
+      if (
+        !now ||
+        now.type !== file.type ||
+        now.item !== file.item ||
+        (!revert && (await fs.lstat(file.path)).isDirectory())
+      ) {
+        throw new Error('文件状态已变化，请重新选择 ' + file.displayName);
+      }
+    }
+    if (revert) return this.svnService.revertFiles(paths);
+    const tracked = eligible.filter((file) => file.type !== 'unversioned');
+    if (tracked.length) await this.svnService.removeFiles(tracked.map((file) => file.path));
+    for (const file of eligible.filter((file) => file.type === 'unversioned')) {
+      await vscode.workspace.fs.delete(vscode.Uri.file(file.path), { useTrash: true });
+    }
+  }
+
+  private async ignore(command: string, entry?: FileStatus) {
+    const undo = command.startsWith('unignore');
+    const key = undo ? command : 'un' + command;
+    const file = undo ? this.undoIgnore.get(key) : entry?.path;
+    if (
+      !file ||
+      (!undo &&
+        (!entry ||
+          blocked(entry) ||
+          entry.type === 'deleted' ||
+          entry.displayName === '.' ||
+          (command === 'ignoreShared' && entry.type !== 'unversioned')))
+    )
+      return;
+    if (await vscode.commands.executeCommand<boolean>(namespace + '.' + command, vscode.Uri.file(file))) {
+      if (undo) this.undoIgnore.delete(key);
+      else this.undoIgnore.set(key, file);
+      this.post('undoIgnore', { undo: Object.fromEntries(this.undoIgnore) });
+    }
+  }
+
+  private async receive(message: PanelMessage) {
+    const { command, request } = message;
+    const entry = this.files.find((file) => file.path === message.file);
+    switch (command) {
+      case 'ready':
+      case 'refresh':
+        return this.refresh();
+      case 'log':
+        if (this.singleFile && this.files.some((file) => ['added', 'unversioned'].includes(file.type))) {
+          vscode.window.showInformationMessage('该文件还没有提交记录，正在打开父目录日志');
+          return vscode.commands.executeCommand(namespace + '.viewLog', vscode.Uri.file(this.folderPath));
         }
-
-        const panel = vscode.window.createWebviewPanel(
-            'svnFolderCommit',
-            '提交文件夹到SVN',
-            column || vscode.ViewColumn.One,
-            {
-                enableScripts: true,
-                localResourceRoots: [extensionUri]
-            }
-        );
-
-        SvnFolderCommitPanel.currentPanel = new SvnFolderCommitPanel(
-            panel,
-            extensionUri,
-            folderPath,
-            svnService,
-            diffProvider,
-            logStorage
-        );
-    }
-
-    private async _update() {
-        const webview = this._panel.webview;
-        this._panel.title = `提交文件夹到SVN: ${path.basename(this.folderPath)}`;
-        
-        // 获取文件状态
-        await this._updateFileStatuses();
-        
-        // 生成HTML
-        webview.html = await this._getHtmlForWebview();
-    }
-
-    private _getFilterInfo(): { totalFiles: number, filteredFiles: number, excludedFiles: number } {
-        return this._filterStats;
-    }
-
-    private async _updateFileStatuses() {
+        return vscode.commands.executeCommand(namespace + '.viewLog', vscode.Uri.file(this.target));
+      case 'fileLog':
+        if (entry) return vscode.commands.executeCommand(namespace + '.viewLog', vscode.Uri.file(entry.path));
+        return;
+      case 'choose':
+        return vscode.commands.executeCommand(namespace + '.openChanges');
+      case 'cancel':
+        if (!this.busy) this.panel.dispose();
+        return;
+      case 'savePrefix':
+        return this.logStorage.addPrefix(message.message?.trim() ?? '');
+      case 'ignoreLocal':
+      case 'ignoreShared':
+      case 'unignoreLocal':
+      case 'unignoreShared':
+        if (!this.busy) await this.ignore(command, entry);
+        return;
+      case 'open':
+        if (entry) await this.diffProvider.showDiff(entry);
+        return;
+      case 'preview':
+        if (!entry) return;
         try {
-            const entries=await this.svnService.candidates(this.folderPath);
-            const root=await this.svnService.workingCopyRoot(this.folderPath);
-            const showMissing=settings().get('showMissingFiles',true);
-            this._fileStatuses=entries.filter(e=>e.type==='conflict' || ((showMissing || e.type!=='missing') &&
-                !this.filterService.shouldExcludeFile(e.path,root))).map(e=>({...e,status:statusLabel(e)}));
-            this._filterStats={totalFiles:entries.length,filteredFiles:this._fileStatuses.length,excludedFiles:entries.length-this._fileStatuses.length};
-        } catch(error) {
-            this._fileStatuses=[];
-            vscode.window.showErrorMessage('读取变更清单失败 '+error);
-        }
-    }
-
-    /**
-     * 将选中的文件加入 changelist（issue #21）
-     * 未版本控制的文件不能加入 changelist，会被自动过滤并提示
-     */
-    private async _setChangelist(filePaths: string[], name: string): Promise<void> {
-        try {
-            if (filePaths.length === 0) {
-                vscode.window.showInformationMessage('请先勾选要操作的文件');
-                return;
-            }
-            if (!name) {
-                vscode.window.showInformationMessage('请输入 changelist 名称');
-                return;
-            }
-
-            // 未版本控制的文件不能加入 changelist
-            const eligible = filePaths.filter(p => {
-                const st = this._fileStatuses.find(f => f.path === p);
-                return st && st.type !== 'unversioned';
-            });
-            const skipped = filePaths.length - eligible.length;
-            if (eligible.length === 0) {
-                vscode.window.showWarningMessage('未版本控制的文件不能加入 changelist，请先将其添加到版本控制（svn add）');
-                return;
-            }
-
-            await this.svnService.setChangelist(eligible, name);
-            if (skipped > 0) {
-                vscode.window.showInformationMessage(`已将 ${eligible.length} 个文件加入 changelist「${name}」（${skipped} 个未版本控制的文件已跳过）`);
-            } else {
-                vscode.window.showInformationMessage(`已将 ${eligible.length} 个文件加入 changelist「${name}」`);
-            }
-            await this._update();
-        } catch (error: any) {
-            vscode.window.showErrorMessage(`加入 changelist 失败: ${error.message}`);
-        }
-    }
-
-    /**
-     * 将选中的文件移出 changelist（issue #21）
-     */
-    private async _removeFromChangelist(filePaths: string[]): Promise<void> {
-        try {
-            if (filePaths.length === 0) {
-                vscode.window.showInformationMessage('请先勾选要操作的文件');
-                return;
-            }
-
-            await this.svnService.removeFromChangelist(filePaths);
-            vscode.window.showInformationMessage(`已将 ${filePaths.length} 个文件移出 changelist`);
-            await this._update();
-        } catch (error: any) {
-            vscode.window.showErrorMessage(`移出 changelist 失败: ${error.message}`);
-        }
-    }
-
-    private async _showFileDiff(filePath: string) {
-        // 创建新的webview面板显示文件差异
-        const diffPanel = vscode.window.createWebviewPanel(
-            'svnFileDiff',
-            `文件差异: ${path.basename(filePath)}`,
-            vscode.ViewColumn.Beside,
-            { enableScripts: true }
-        );
-
-        const diff = await this.diffProvider.getDiff(filePath).catch(error=>'无法读取差异 '+error);
-        diffPanel.webview.html = this._getHtmlForDiffView(filePath, diff);
-    }
-
-    private submitting=false;
-    private async _commitFiles(files:string[],message:string) {
-        if(this.submitting) return;
-        this.submitting=true;
-        try {
-            const result=await this.svnService.commitFiles(files,message,this.folderPath,this._fileStatuses);
-            if(result.status==='committed') {
-                this.logStorage.addLog(message,this.folderPath);
-                vscode.window.showInformationMessage('已提交到 r'+result.revision);
-                this._panel.dispose();
-                return;
-            }
-            const label={conflict:'请先解决冲突',skipped:'已跳过提交',updated:'仅更新，未提交',cancelled:'已取消提交',unchanged:'没有变更'}[result.status];
-            vscode.window.showInformationMessage(label);
-            await this._update();
-        } catch(error) {
-            vscode.window.showErrorMessage('提交失败 '+error);
-            await this._update();
-        } finally {this.submitting=false;}
-    }
-
-    private async _generateAICommitLog(files:string[]):Promise<string> {
-        const selected=new Set(files);
-        const entries=this._fileStatuses.filter(e=>selected.has(e.path));
-        if(!entries.length || entries.length!==selected.size) throw new Error('请先选择有效的文件');
-        if(!await prepareDocuments(files,false)) return '';
-        const diffs=await this.diffProvider.collectDiffs(entries,this.folderPath);
-        return this.aiService.generateCommitMessage(diffs.join('\n\n'));
-    }
-
-    private _setupMessageHandlers() {
-        // 添加一个标志，表示 AI 生成是否正在进行中
-        let isGeneratingAILog = false;
-
-        this._panel.webview.onDidReceiveMessage(
-            async (message) => {
-                const paths:string[]=message.files || (message.file ? [message.file]:[]);
-                const known=new Set(this._fileStatuses.map(f=>f.path));
-                if(paths.some(p=>!known.has(p))) {vscode.window.showWarningMessage('变更清单已过期，请重新选择');return;}
-                switch (message.command) {
-                    case 'commit':
-                        await this._commitFiles(message.files, message.message);
-                        return;
-                    case 'showError':
-                        // webview 前端校验的错误提示（此前该消息无人处理，提示被静默丢弃）
-                        vscode.window.showErrorMessage(message.text || '未知错误');
-                        return;
-                    case 'showDiff':
-                        await this._showFileDiff(message.file);
-                        return;
-                    case 'generateAILog':
-                        // 如果已经在生成中，则不再重复调用
-                        if (isGeneratingAILog) {
-                            this.outputChannel.appendLine(`[generateAILog] 已有 AI 生成任务正在进行中，忽略此次请求`);
-                            return;
-                        }
-
-                        try {
-                            isGeneratingAILog = true;
-                            this._panel.webview.postMessage({ command: 'setGeneratingStatus', status: true });
-                            
-                            // 生成 AI 日志
-                            const aiLog = await this._generateAICommitLog(message.files);
-                            
-                            // 应用前缀
-                            if (aiLog) {
-                                const messageWithPrefix = message.prefix ? message.prefix+'\n'+aiLog : aiLog;
-                                this._panel.webview.postMessage({ 
-                                    command: 'setCommitMessage', 
-                                    message: messageWithPrefix, draft:message.draft, prefix:message.prefix
-                                });
-                            }
-                        } catch (error: any) {
-                            vscode.window.showErrorMessage(`生成 AI 提交日志失败: ${error.message}`);
-                        } finally {
-                            isGeneratingAILog = false;
-                            this._panel.webview.postMessage({ command: 'setGeneratingStatus', status: false });
-                        }
-                        return;
-                    case 'savePrefix':
-                        // 保存前缀到历史记录
-                        this.logStorage.addPrefix(message.prefix);
-                        return;
-                    case 'selectedFiles':
-                        // 处理选中的文件列表
-                        return;
-                    case 'showSideBySideDiff':
-                        // 查找文件状态
-                        const fileStatus = this._fileStatuses.find(f => f.path === message.file);
-                        if (fileStatus && fileStatus.type === 'modified') {
-                            // 如果是修改状态，显示左右对比
-                            await this.diffProvider.showDiff(message.file);
-                        } else {
-                            // 其他状态，直接打开文件
-                            const uri = vscode.Uri.file(message.file);
-                            try {
-                                await vscode.commands.executeCommand('vscode.open', uri);
-                            } catch (error: any) {
-                                vscode.window.showErrorMessage(`打开文件失败: ${error.message}`);
-                            }
-                        }
-                        return;
-                    case 'revertFile':
-                        await this._revertFile(message.file);
-                        return;
-                    case 'revertFiles':
-                        await this._revertFiles(message.files || []);
-                        return;
-                    case 'deleteFile':
-                        await this._deleteFile(message.file);
-                        return;
-                    case 'deleteFiles':
-                        await this._deleteFiles(message.files || []);
-                        return;
-                    case 'setChangelist':
-                        await this._setChangelist(message.files || [], String(message.name || '').trim());
-                        return;
-                    case 'removeChangelist':
-                        await this._removeFromChangelist(message.files || []);
-                        return;
-                }
-            },
-            null,
-            this._disposables
-        );
-    }
-
-    private async _getHtmlForWebview(): Promise<string> {
-        try {
-            // 准备模板变量
-            const templateVariables = {
-                FILTER_INFO: this._renderFilterInfo(),
-                FILE_LIST: this._renderFileList(this._fileStatuses),
-                PREFIX_OPTIONS: this._renderPrefixOptions(),
-                LATEST_PREFIX: escapeHtml(this.logStorage.getLatestPrefix()),
-                CHANGELIST_OPTIONS: this._renderChangelistOptions(),
-                ALLOW_EMPTY_COMMIT_MESSAGE: settings().get<boolean>('allowEmptyCommitMessage', false) ? 'true' : 'false'
-            };
-
-            // 使用内联模板（CSS 和 JS 内嵌在 HTML 中）
-            return await this.templateManager.loadInlineTemplate('folderCommitPanel', templateVariables);
+          this.post('preview', { request, ...(await this.diffProvider.preview(this.folderPath, entry)) });
         } catch (error) {
-            console.error('加载模板失败，使用备用模板:', error);
-            // 如果模板加载失败，返回一个简单的备用模板
-            return this._getFallbackHtml();
+          this.post('preview', { request, notice: String(error) });
         }
+        return;
     }
-
-    private _getFallbackHtml(): string {
-        return `
-            <!DOCTYPE html>
-            <html>
-            <head>
-                <meta charset="UTF-8">
-                <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline';">
-                <style>
-                    body { padding: 20px; font-family: var(--vscode-font-family); }
-                    .error { color: var(--vscode-errorForeground); }
-                </style>
-            </head>
-            <body>
-                <div class="error">
-                    <h2>模板加载失败</h2>
-                    <p>无法加载文件夹提交面板模板，请检查模板文件是否存在。</p>
-                </div>
-            </body>
-            </html>
-        `;
+    if (this.busy || this.disposed) return;
+    this.busy = true;
+    this.post('busy', { active: true });
+    let refresh = command !== 'generate';
+    try {
+      await this.refreshing;
+      const paths = new Set(message.files);
+      const selected = this.files.filter((file) => paths.has(file.path));
+      if (
+        !selected.length ||
+        selected.length !== paths.size ||
+        selected.some(blocked) ||
+        (message.version !== undefined && message.version !== this.version)
+      ) {
+        throw new Error('变更清单已过期，请刷新并重新勾选文件');
+      }
+      switch (command) {
+        case 'commit':
+          await this.commit(selected, message.message ?? '');
+          break;
+        case 'generate':
+          refresh = selected.some((file) => file.dirty);
+          await this.generate(selected, message);
+          break;
+        case 'revertFiles':
+        case 'deleteFiles':
+        case 'setChangelist':
+        case 'removeChangelist':
+          await this.changeFiles(command, selected);
+          break;
+      }
+    } finally {
+      this.busy = false;
+      this.post('busy', { active: false });
+      if (refresh) await SvnFolderCommitPanel.refreshFor(this.target);
+      else if (this.refreshPending) await this.refresh();
     }
-
-    private _renderFilterInfo(): string {
-        const filterInfo = this._getFilterInfo();
-        const hasExcluded = filterInfo.excludedFiles > 0;
-        const cssClass = hasExcluded ? 'filter-info has-excluded' : 'filter-info';
-        
-        if (filterInfo.totalFiles === 0) {
-            return `<div class="${cssClass}">📁 没有检测到文件变更</div>`;
-        }
-        
-        if (hasExcluded) {
-            return `<div class="${cssClass}">
-                🔍 文件统计: 总共 ${filterInfo.totalFiles} 个文件，显示 ${filterInfo.filteredFiles} 个，
-                <strong>排除了 ${filterInfo.excludedFiles} 个文件</strong>
-                <br>💡 被排除的文件不会显示在列表中，也不会被提交到SVN
-            </div>`;
-        } else {
-            return `<div class="${cssClass}">📊 显示 ${filterInfo.filteredFiles} 个文件</div>`;
-        }
-    }
-
-    private _renderFileList(files: FileStatus[]): string {
-        return files.map(file => {
-            const escapedPath=escapeHtml(file.path);
-            const escapedFileName=escapeHtml(path.basename(file.displayName))+(file.directory?'/':'');
-            const escapedFilePath=escapeHtml(path.dirname(file.displayName));
-            const escapedChangelist=escapeHtml(file.changelist || '');
-            const blocked=['conflict','obstructed','unknown'].includes(file.type);
-
-            // 根据状态设置不同的样式类
-            let statusClass = file.type;
-            if (file.status.includes('冲突')) {
-                statusClass = 'conflict';
-            } else if (file.status.includes('丢失')) {
-                statusClass = 'missing';
-            }
-
-            // 确定是否显示恢复按钮（只在文件是已修改、已删除或丢失状态时显示）
-            const showRevertButton = file.type === 'modified' || file.type === 'deleted' || file.type === 'missing';
-            // 确定是否显示删除按钮（已计划删除的文件无需再删除）
-            const showDeleteButton = !blocked && file.type !== 'deleted' && !file.directory;
-
-            return `
-                <div class="file-item status-${statusClass}" 
-                     data-path="${escapedPath}"
-                     data-name="${escapeHtml(file.displayName)}"
-                     data-type="${file.type}"
-                     ${file.changelist ? `data-changelist="${escapedChangelist}"` : ''}>
-                    <span class="checkbox-cell">
-                        <input type="checkbox" class="file-checkbox" ${blocked?'disabled':''}>
-                    </span>
-                    <span class="file-name" title="${escapedFileName}">${escapedFileName}</span>
-                    <span class="file-path" title="${escapedFilePath}">${escapedFilePath}</span>
-                    <span class="file-status" title="${file.status}${file.changelist ? ' | changelist: ' + escapedChangelist : ''}">${file.status}${file.changelist ? `<span class="changelist-badge" title="changelist: ${escapedChangelist}">🏷${escapedChangelist}</span>` : ''}</span>
-                    <span class="file-action">
-                        ${file.type !== 'deleted' && file.type !== 'missing' ? `
-                            <button class="diff-button" title="查看内联差异">差异</button>
-                            <button class="side-by-side-button" title="${file.type === 'modified' ? '查看左右对比' : '打开文件'}">${file.type === 'modified' ? '对比' : '打开'}</button>
-                        ` : ''}
-                        ${showRevertButton ? `
-                            <button class="revert-button" title="恢复文件修改">恢复</button>
-                        ` : ''}
-                        ${showDeleteButton ? `
-                            <button class="delete-button" title="${file.type === 'unversioned' ? '删除本地文件' : '从版本控制中删除文件'}">删除</button>
-                        ` : ''}
-                    </span>
-                </div>
-            `;
-        }).join('');
-    }
-
-    private _renderPrefixOptions(): string {
-        const prefixes = this.logStorage.getPrefixes();
-        return prefixes.map(prefix =>
-            `<option value="${escapeHtml(prefix)}">${escapeHtml(prefix)}</option>`
-        ).join('');
-    }
-
-    /**
-     * 渲染 changelist 筛选下拉选项（issue #21）
-     * 值使用特殊标记：空=全部，__ungrouped__=未分组，其余为 changelist 名称
-     */
-    private _renderChangelistOptions(): string {
-        const names = [...new Set(
-            this._fileStatuses.map(f => f.changelist).filter((c): c is string => !!c)
-        )].sort((a, b) => a.localeCompare(b));
-
-        let html = '<option value="">全部文件</option>';
-        if (names.length > 0) {
-            html += `<option value="__ungrouped__">未分组 (${this._fileStatuses.filter(f => !f.changelist).length})</option>`;
-            html += names.map(name => {
-                const count = this._fileStatuses.filter(f => f.changelist === name).length;
-                const escaped = escapeHtml(name);
-                return `<option value="${escaped}">${escaped} (${count})</option>`;
-            }).join('');
-        }
-        return html;
-    }
-
-    private _getHtmlForDiffView(filePath: string, diff: string): string {
-        return `
-            <!DOCTYPE html>
-            <html>
-            <head>
-                <meta charset="UTF-8">
-                <style>
-                    .diff-content {
-                        font-family: monospace;
-                        white-space: pre;
-                        padding: 10px;
-                    }
-                    .diff-added { background-color: var(--vscode-diffEditor-insertedTextBackground); }
-                    .diff-removed { background-color: var(--vscode-diffEditor-removedTextBackground); }
-                </style>
-            </head>
-            <body>
-                <h2>文件差异: ${path.basename(filePath)}</h2>
-                <div class="diff-content">${this._formatDiff(diff)}</div>
-            </body>
-            </html>
-        `;
-    }
-
-    private _formatDiff(diff: string): string {
-        return diff
-            .replace(/</g, '&lt;')
-            .replace(/>/g, '&gt;')
-            .split('\n')
-            .map(line => {
-                if (line.startsWith('+')) {
-                    return `<div class="diff-added">${line}</div>`;
-                } else if (line.startsWith('-')) {
-                    return `<div class="diff-removed">${line}</div>`;
-                }
-                return `<div>${line}</div>`;
-            })
-            .join('');
-    }
-
-    private async _revertFile(filePath: string): Promise<void> {
-        await this._revertFiles([filePath]);
-    }
-
-    /**
-     * 批量恢复文件（丢弃本地修改）
-     */
-    private async _revertFiles(filePaths: string[]): Promise<void> {
-        try {
-            if (filePaths.length === 0) {
-                return;
-            }
-            const detail = filePaths.length <= 3
-                ? filePaths.map(f => path.basename(f)).join('、')
-                : `${path.basename(filePaths[0])} 等 ${filePaths.length} 个文件`;
-            const result = await vscode.window.showWarningMessage(
-                `确定要恢复「${detail}」的本地修改吗？此操作不可撤销。`,
-                { modal: true },
-                '确定恢复',
-                '取消'
-            );
-
-            if (result === '确定恢复') {
-                await this.svnService.revertFiles(filePaths);
-                vscode.window.showInformationMessage(`已成功恢复 ${filePaths.length} 个文件`);
-                // 刷新文件状态列表
-                await this._update();
-            }
-        } catch (error: any) {
-            vscode.window.showErrorMessage(`恢复文件失败: ${error.message}`);
-        }
-    }
-
-    /**
-     * 删除单个文件
-     */
-    private async _deleteFile(filePath: string): Promise<void> {
-        await this._deleteFiles([filePath]);
-    }
-
-    /**
-     * 批量删除文件
-     * 版本控制中的文件执行 svn delete --force（同时删除本地文件）；
-     * 未版本控制的文件直接移到系统回收站
-     */
-    private async _deleteFiles(filePaths: string[]): Promise<void> {
-        try {
-            if (filePaths.length === 0) {
-                return;
-            }
-
-            for(const file of filePaths) {
-                if((await vscode.workspace.fs.stat(vscode.Uri.file(file)).then(stat=>stat.type,()=>0)) & vscode.FileType.Directory) {
-                    throw new Error('为避免删除未选中的子项，请逐项选择文件');
-                }
-            }
-            // 分类：未版本控制的文件走本地删除，其余走 svn delete
-            const unversionedFiles: string[] = [];
-            const versionedFiles: string[] = [];
-            filePaths.forEach(filePath => {
-                const fileStatus = this._fileStatuses.find(f => f.path === filePath);
-                if (fileStatus?.type === 'unversioned') {
-                    unversionedFiles.push(filePath);
-                } else {
-                    versionedFiles.push(filePath);
-                }
-            });
-
-            const detail = filePaths.length <= 3
-                ? filePaths.map(f => path.basename(f)).join('、')
-                : `${path.basename(filePaths[0])} 等 ${filePaths.length} 个文件`;
-            const tips: string[] = [];
-            if (versionedFiles.length > 0) {
-                tips.push(`${versionedFiles.length} 个文件将从版本控制中删除（计划删除，提交后生效）`);
-            }
-            if (unversionedFiles.length > 0) {
-                tips.push(`${unversionedFiles.length} 个未版本控制的文件将移到系统回收站`);
-            }
-            const result = await vscode.window.showWarningMessage(
-                `确定要删除「${detail}」吗？\n${tips.join('；')}。`,
-                { modal: true, detail: '删除操作会连同本地文件一起删除（未版本控制文件移入回收站）。' },
-                '确定删除',
-                '取消'
-            );
-
-            if (result !== '确定删除') {
-                return;
-            }
-
-            if(!await prepareDocuments(filePaths,false)) return;
-            if (versionedFiles.length > 0) {
-                await this.svnService.removeFiles(versionedFiles);
-            }
-            if (unversionedFiles.length > 0) {
-                for (const filePath of unversionedFiles) {
-                    await vscode.workspace.fs.delete(vscode.Uri.file(filePath), { useTrash: true });
-                }
-            }
-
-            vscode.window.showInformationMessage(`已成功删除 ${filePaths.length} 个文件`);
-            // 刷新文件状态列表
-            await this._update();
-        } catch (error: any) {
-            vscode.window.showErrorMessage(`删除文件失败: ${error.message}`);
-        }
-    }
-
-    public dispose() {
-        SvnFolderCommitPanel.currentPanel = undefined;
-        this._panel.dispose();
-        while (this._disposables.length) {
-            const disposable = this._disposables.pop();
-            if (disposable) {
-                disposable.dispose();
-            }
-        }
-    }
-} 
+  }
+}

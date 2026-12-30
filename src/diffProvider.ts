@@ -1,11 +1,12 @@
 import { settings, snapshotScheme } from './extensionIdentity';
 import * as vscode from 'vscode';
 import * as path from 'path';
-import { promises as fs } from 'fs';
+import { constants, promises as fs } from 'fs';
 import * as iconv from 'iconv-lite';
 import { TextDecoder } from 'util';
 import { SvnService } from './svnService';
-import { svnTarget } from './svnArgs';
+import { inside, svnTarget } from './svnArgs';
+import { existingDirectory } from './svnWorkspace';
 import { ParsedStatusFile } from './svnStatusParser';
 
 /** 元数据按 UTF-8 读取，文件正文依据编辑器配置或实际字节解码。 */
@@ -16,7 +17,8 @@ export function decodeFile(data: Buffer, file: string) {
     | (vscode.TextDocument & { encoding?: string })
     | undefined;
   const preferred =
-    opened?.encoding || vscode.workspace.getConfiguration('files', vscode.Uri.file(file)).get<string>('encoding');
+    opened?.encoding ||
+    vscode.workspace.getConfiguration('files', vscode.Uri.file(file)).get<string>('encoding');
   const bom =
     data[0] === 255 && data[1] === 254
       ? 'utf16le'
@@ -86,6 +88,33 @@ export function snapshot(file: string, version: string, content: Buffer) {
   return uri;
 }
 
+interface DiffPreview {
+  directory?: boolean;
+  notice?: string;
+  diff?: string;
+  truncated?: boolean;
+}
+
+const previewLimit = 512 * 1024;
+const previewLines = 3000;
+
+/** 预览和生成日志共用同一读取范围，不能沿链接读取目标文件。 */
+async function readNewFile(file: string, limit: number) {
+  if (!(await fs.lstat(file)).isFile()) return;
+  const handle = await fs.open(
+    file,
+    constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0)
+  );
+  try {
+    if (!(await handle.stat()).isFile()) return;
+    const data = Buffer.alloc(limit + 1);
+    const { bytesRead } = await handle.read(data, 0, data.length, 0);
+    return data.subarray(0, bytesRead);
+  } finally {
+    await handle.close();
+  }
+}
+
 export class SvnDiffProvider {
   constructor(private readonly svnService: SvnService) {}
   async getDiff(file: string) {
@@ -95,22 +124,20 @@ export class SvnDiffProvider {
       // 本地工作副本的 diff 使用字面路径，不解析末尾的定位版本标记。
       const raw = await this.svnService.executeSvnBytes(['diff', '--depth', 'empty', '--', file], cwd);
       const decoded = decodeDiff(raw, file);
-      return (settings().get('showEncodingInfo', false) ? '编码 ' + decoded.encoding + '\n' : '') + decoded.text;
+      return (
+        (settings().get('showEncodingInfo', false) ? '编码 ' + decoded.encoding + '\n' : '') + decoded.text
+      );
     } catch (error) {
-      if (!stat?.isFile() || (await this.svnService.getFileStatus(file)) !== '未版本控制') throw error;
+      if (!stat || stat.isDirectory() || (await this.svnService.getFileStatus(file)) !== '未版本控制')
+        throw error;
       return this.newFile(file);
     }
   }
   private async newFile(file: string) {
-    const handle = await fs.open(file, 'r');
-    try {
-      const data = Buffer.alloc(50001);
-      const { bytesRead } = await handle.read(data, 0, data.length, 0);
-      const decoded = decodeFile(data.subarray(0, bytesRead), file);
-      return decoded.text + (bytesRead === data.length ? '\n[新增文件内容已截断]' : '');
-    } finally {
-      await handle.close();
-    }
+    const data = await readNewFile(file, 50000);
+    if (!data) return '[仅文件名，跳过符号链接或特殊文件]';
+    const decoded = decodeFile(data.subarray(0, 50000), file);
+    return decoded.text + (data.length > 50000 ? '\n[新增文件内容已截断]' : '');
   }
   async collectDiffs(entries: ParsedStatusFile[], cwd: string) {
     const result = new Map<string, string>();
@@ -160,13 +187,68 @@ export class SvnDiffProvider {
   async hasChanges(file: string) {
     return (await this.svnService.getFileStatus(file)) !== '无修改';
   }
-  async showDiff(file: string) {
-    const base = await this.svnService.getFileContent(svnTarget(file), path.dirname(file));
+  /** 预览只读取当前节点。目录只能查看自身属性，避免带出未选中的后代。 */
+  async preview(folder: string, entry: ParsedStatusFile): Promise<DiffPreview> {
+    const file = entry.path;
+    if (!inside(folder, file)) throw new Error('预览路径不在本次提交目录中');
+    const stat = await fs.lstat(file).catch((error) => {
+      if (error.code !== 'ENOENT') throw error;
+      return undefined;
+    });
+    const directory = entry.directory || stat?.isDirectory();
+    if (entry.type === 'missing')
+      return { notice: '本地路径已丢失，提交前将确认是否从仓库删除，也可选择恢复。' };
+    if (
+      directory &&
+      (entry.type === 'unversioned' || (entry.type === 'added' && entry.props !== 'modified'))
+    ) {
+      return { directory: true, notice: '新增目录。请在清单中勾选需要一起提交的文件。' };
+    }
+    const unversioned = entry.type === 'unversioned';
+    let data: Buffer;
+    if (unversioned) {
+      const content = await readNewFile(file, previewLimit);
+      if (!content) return { notice: '此路径无法预览，请检查文件状态。' };
+      data = content;
+    } else {
+      data = await this.svnService.executeSvnBytes(
+        ['diff', '--internal-diff', '--depth', 'empty', '--', file],
+        await existingDirectory(folder)
+      );
+    }
+    if (!data.length)
+      return { directory, notice: unversioned ? '这是一个空文件。' : '没有可显示的文本差异。' };
+    const decoded = (unversioned ? decodeFile : decodeDiff)(data.subarray(0, previewLimit), file);
+    if (decoded.encoding === 'binary') return { notice: '二进制文件不支持文本预览。' };
+    const lines = decoded.text.replace(/\r?\n$/, '').split(/\r?\n/, previewLines + 1);
+    const shown = lines.slice(0, previewLines);
+    const diff = unversioned
+      ? '@@ -0,0 +1,' + shown.length + ' @@\n' + shown.map((line) => '+' + line).join('\n')
+      : shown.join('\n');
+    return {
+      directory,
+      diff,
+      truncated: data.length > previewLimit || lines.length > previewLines,
+      notice: settings().get('showEncodingInfo', false) ? '编码 ' + decoded.encoding : undefined
+    };
+  }
+
+  async showDiff(target: string | ParsedStatusFile) {
+    const entry = typeof target === 'string' ? undefined : target;
+    const file = typeof target === 'string' ? target : target.path;
+    const removed = entry?.type === 'deleted' || entry?.type === 'missing';
+    if (entry?.directory || (!removed && !(await fs.lstat(file)).isFile())) {
+      throw new Error('请在面板中预览目录或链接变更');
+    }
+    const added = entry?.type === 'unversioned' || (entry?.type === 'added' && !entry.copied);
+    const base = added
+      ? Buffer.alloc(0)
+      : await this.svnService.getFileContent(svnTarget(file), await existingDirectory(path.dirname(file)));
     await vscode.commands.executeCommand(
       'vscode.diff',
-      snapshot(file, 'BASE', base),
-      vscode.Uri.file(file),
-      path.basename(file) + ' · 基线与工作副本'
+      snapshot(file, added ? '新增' : 'BASE', base),
+      removed ? snapshot(file, '删除', Buffer.alloc(0)) : vscode.Uri.file(file),
+      path.basename(file) + (removed ? ' · 基线与删除结果' : ' · 基线与工作副本')
     );
     return true;
   }

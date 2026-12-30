@@ -9,7 +9,11 @@ async function run() {
     uri = vscode.Uri.file(file);
   const assert = require('node:assert/strict');
   const expected = {
-    命令: 25,
+    命令: 31,
+    本地忽略: [true, true],
+    团队忽略: ['临时 @.txt', ''],
+    工作副本发现: true,
+    提交与日志面板: true,
     默认根目录检测结果: [true, true],
     更新前: ['未保存内容 base', true, 'base', true],
     更新后: ['未保存内容 base', true, 'base'],
@@ -28,7 +32,9 @@ async function run() {
   const ext = vscode.extensions.getExtension('pengfeiSummer.vscode-svn-ai');
   write('环境', [vscode.version, ext?.extensionPath, ext?.packageJSON?.version]);
   await ext.activate();
-  write('命令', (await vscode.commands.getCommands(true)).filter((x) => x.startsWith('vscode-svn.')).length);
+  const registered = (await vscode.commands.getCommands(true)).filter((x) => x.startsWith('vscode-svn.'));
+  write('命令', registered.length);
+  assert.deepEqual(registered.sort(), ext.packageJSON.contributes.commands.map((c) => c.command).sort());
   const s = new (require(path.join(ext.extensionPath, 'out/svnService.js')).SvnService)();
   write('默认根目录检测结果', [await s.isInWorkingCopy(wc), await s.isInWorkingCopy(file)]);
   await vscode.workspace
@@ -51,9 +57,45 @@ async function run() {
   await vscode.commands.executeCommand('vscode-svn.updateFile', uri);
   write('干净文件更新', fs.readFileSync(file, 'utf8'));
   fs.writeFileSync(file, '修改内容');
+  const command = (name, target) => vscode.commands.executeCommand('vscode-svn.' + name, target);
+  const hasTab = (title) =>
+    vscode.window.tabGroups.all.some((group) => group.tabs.some((tab) => tab.label === title));
+  async function waitForTabs(titles) {
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      if (titles.every(hasTab)) return true;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    write(
+      '实际打开的标签',
+      vscode.window.tabGroups.all.flatMap((group) => group.tabs.map((tab) => tab.label))
+    );
+    return false;
+  }
+  write('本地忽略', [await command('ignoreLocal', uri), await command('unignoreLocal', uri)]);
+  const other = vscode.Uri.file(path.join(wc, '临时 @.txt'));
+  fs.writeFileSync(other.fsPath, '测试');
+  const state = () =>
+    cp.execFileSync('svn', ['status', '--xml', '--no-ignore', '--', '临时 @.txt@'], {
+      cwd: wc,
+      encoding: 'utf8'
+    });
+  const rules = () =>
+    cp.execFileSync('svn', ['proplist', '--verbose', '--xml', '.'], { cwd: wc, encoding: 'utf8' });
+  assert.equal(await command('ignoreShared', other), true);
+  const rule =
+    rules().includes('临时 @.txt') && state().includes('item="ignored"') ? '临时 @.txt' : '忽略失败';
+  assert.equal(await command('unignoreShared', other), true);
+  write('团队忽略', [
+    rule,
+    !rules().includes('svn:ignore') && state().includes('unversioned') ? '' : '取消失败'
+  ]);
+  await command('openChanges', vscode.Uri.file(path.join(base, 'discovery')));
+  write('工作副本发现', await waitForTabs(['SVN 提交 · nested']));
   await vscode.commands.executeCommand('vscode-svn.commitFile', uri);
   await vscode.commands.executeCommand('vscode-svn.uploadFolder', vscode.Uri.file(wc));
   await vscode.commands.executeCommand('vscode-svn.viewLog', vscode.Uri.file(wc));
+  write('提交与日志面板', await waitForTabs(['SVN 提交 · test.txt', 'SVN 提交 · wc', 'SVN 日志 · wc']));
   const diff = new (require(path.join(ext.extensionPath, 'out/diffProvider.js')).SvnDiffProvider)(s);
   await diff.showDiff(file);
   write(

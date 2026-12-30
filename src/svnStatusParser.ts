@@ -22,6 +22,7 @@ export interface ParsedStatusFile {
   movedFrom?: string;
   movedTo?: string;
   copied?: boolean;
+  fileExternal?: boolean;
   directory?: boolean;
 }
 
@@ -78,6 +79,7 @@ export function parseSvnStatusOutput(source: string, folder: string): ParsedStat
       props,
       treeConflicted,
       copied: wc.getAttribute('copied') === 'true',
+      fileExternal: wc.getAttribute('file-external') === 'true',
       movedFrom: moved('moved-from'),
       movedTo: moved('moved-to'),
       changelist:

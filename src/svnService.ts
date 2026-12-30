@@ -9,6 +9,7 @@ import { SvnRunner } from './svnRunner';
 import { existingDirectory, prepareDocuments, SvnWorkspace } from './svnWorkspace';
 import { parseXml, ParsedStatusFile } from './svnStatusParser';
 import { SvnOperations } from './svnOperations';
+import { changeSharedIgnore, IgnoreAction, ignoreChanges } from './svnIgnore';
 
 export interface ConflictFile {
   path: string;
@@ -27,13 +28,15 @@ export function validateMessage(message: string): string | undefined {
 
 /** 所有写操作按工作副本排队，同一任务内部使用不重复入队的私有方法。 */
 export class SvnService {
-  private readonly filter = new SvnFilterService();
+  readonly filterService: SvnFilterService;
   private readonly runner: SvnRunner;
-  private readonly workspace = new SvnWorkspace(this, this.filter);
+  private readonly workspace: SvnWorkspace;
   private readonly pending = new Map<string, Promise<unknown>>();
   readonly operations: SvnOperations;
 
   constructor(context?: vscode.ExtensionContext) {
+    this.filterService = new SvnFilterService(context?.globalState, this);
+    this.workspace = new SvnWorkspace(this, this.filterService);
     const output = vscode.window.createOutputChannel('SVN');
     context?.subscriptions?.push(output);
     this.runner = new SvnRunner(output, context ? new SvnAuthService(context) : undefined);
@@ -81,6 +84,32 @@ export class SvnService {
   candidates(folder: string) {
     return this.workspace.candidates(folder);
   }
+  async filterCandidates(entries: ParsedStatusFile[], root: string): Promise<ParsedStatusFile[]> {
+    const excluded = entries.filter(
+      (e) => e.type !== 'conflict' && this.filterService.shouldExcludeFile(e.path, root)
+    );
+    if (!excluded.length) return entries;
+    const hidden = new Set(excluded.map((e) => e.path));
+    for (const file of await ignoreChanges(this, excluded, root)) hidden.delete(file);
+    const blocked = new Set(
+      excluded
+        .filter((e) => hidden.has(e.path) && ['added', 'unversioned', 'replaced'].includes(e.type))
+        .map((e) => e.path)
+    );
+    return entries.filter((entry) => {
+      if (hidden.has(entry.path)) return false;
+      if (!blocked.size || entry.type === 'conflict') return true;
+      for (let dir = path.dirname(entry.path); inside(root, dir); dir = path.dirname(dir)) {
+        if (blocked.has(dir)) return false;
+        if (dir === root) break;
+      }
+      return true;
+    });
+  }
+  changeSharedIgnore(file: string, action: IgnoreAction): Promise<string> {
+    const target = path.resolve(file);
+    return this.write(target, (root) => changeSharedIgnore(this, root, target, action));
+  }
   getFileStatus(target: string) {
     return this.workspace.fileStatus(target);
   }
@@ -116,18 +145,37 @@ export class SvnService {
       const selected = Array.from(new Set(files.map((f) => path.resolve(basePath, f))));
       if (selected.some((f) => !inside(basePath, f) || !inside(root, f)))
         throw new Error('选中目标不属于当前目录');
-      if (selected.some((f) => this.filter.shouldExcludeFile(f, root))) return { status: 'skipped' };
+      if (selected.some((f) => this.filterService.isLocallyIgnored(f, root))) return { status: 'skipped' };
       if (!(await prepareDocuments(selected, false))) return { status: 'cancelled' };
       let scope = path.resolve(basePath);
-      while (scope !== root && ['未版本控制', '已添加'].includes(await this.getFileStatus(scope)))
+      while (path.relative(root, scope)) {
+        const status = await this.getFileStatus(scope);
+        if (status === '已忽略' || (status === '已删除' && !selected.includes(scope)))
+          return { status: 'skipped' };
+        if (status !== '未版本控制' && status !== '已添加') break;
         scope = path.dirname(scope);
+      }
       const selection = new Set(selected);
       const previous = new Map(expected?.map((e) => [e.path, e]));
       for (let attempt = 0; attempt < 2; attempt++) {
         // 普通单文件只检查目标节点，避免为一次提交递归扫描整个项目。
-        const direct = single && !expected && selected.length === 1 && scope === basePath;
+        const direct =
+          single && selected.length === 1 && scope === basePath && path.dirname(selected[0]) === scope;
+        if (direct && (await fs.stat(path.join(selected[0], '.svn')).catch(() => undefined)))
+          throw new Error('不能跨工作副本提交');
         const entries = direct ? await this.status(selected[0]) : await this.candidates(scope);
         const index = new Map(entries.map((f) => [f.path, f]));
+        const excluded = new Set(selected.filter((file) => this.filterService.shouldExcludeFile(file, root)));
+        const exceptions = await ignoreChanges(
+          this,
+          entries.filter(
+            (e) =>
+              selection.has(e.path) &&
+              (e.type === 'deleted' || (e.props === 'modified' && excluded.has(e.path)))
+          ),
+          root
+        );
+        for (const file of excluded) if (!exceptions.has(file)) return { status: 'skipped' };
         const targets = new Map<string, ParsedStatusFile>();
         for (const file of selected) {
           const entry = index.get(file);
@@ -138,13 +186,20 @@ export class SvnService {
           }
           if (direct && entry.type === 'unversioned' && (await this.getFileStatus(file)) === '已忽略')
             return { status: 'skipped' };
+          // 未保存文档的预览无法区分无属性和有但未修改的属性。
+          const before = previous.get(file);
           if (
             !attempt &&
             expected &&
-            (previous.get(file)?.type !== entry.type || previous.get(file)?.item !== entry.item)
+            (before?.type !== entry.type ||
+              before.item !== entry.item ||
+              (before.props === 'modified') !== (entry.props === 'modified') ||
+              (before.props === 'conflicted') !== (entry.props === 'conflicted'))
           )
             throw new Error('文件状态已变化，请重新确认 ' + file);
           if (entry.type === 'conflict') return { status: 'conflict' };
+          if (single && !expected && entry.type === 'deleted')
+            throw new Error('该文件已登记为删除，请打开父目录的提交面板核对删除和属性变更');
           if (['obstructed', 'unknown'].includes(entry.type)) throw new Error('请先处理异常状态 ' + file);
           if ([entry.movedFrom, entry.movedTo].some((other) => other && !selection.has(other)))
             throw new Error('移动操作需要同时选择来源和目标');
@@ -152,6 +207,10 @@ export class SvnService {
           for (let dir = path.dirname(file); inside(root, dir); dir = path.dirname(dir)) {
             const parent = index.get(dir);
             if (parent && ['added', 'unversioned', 'replaced'].includes(parent.type)) {
+              if (!selection.has(dir) && this.filterService.shouldExcludeFile(dir, root))
+                throw new Error('新增父目录已被排除，无法随子项提交 ' + dir);
+              if (!selection.has(dir) && parent.props === 'modified')
+                throw new Error('新增父目录有属性变更，请在上级目录核对并同时勾选 ' + dir);
               if ((parent.copied || parent.type === 'replaced') && !selection.has(dir))
                 throw new Error('请同时选择复制或替换的父目录 ' + dir);
               targets.set(dir, parent);
@@ -161,9 +220,15 @@ export class SvnService {
         }
         const plan = Array.from(targets.values()).sort((a, b) => a.path.length - b.path.length);
         const missing = plan.filter((e) => e.type === 'missing');
-        const structural = plan.filter((e) => e.copied || ['deleted', 'missing', 'replaced'].includes(e.type));
+        const structural = plan.filter(
+          (e) => e.copied || ['deleted', 'missing', 'replaced'].includes(e.type)
+        );
         for (const parent of structural) {
-          if (entries.some((e) => inside(parent.path, e.path) && !targets.has(e.path) && e.type !== 'unversioned'))
+          if (
+            entries.some(
+              (e) => inside(parent.path, e.path) && !targets.has(e.path) && e.type !== 'unversioned'
+            )
+          )
             throw new Error('目录操作涉及未选中的变更，请检查 ' + parent.path);
         }
         // 复制和删除在仓库中是整棵子树操作，浅层提交也会影响后代。
@@ -177,7 +242,11 @@ export class SvnService {
             const name = node.getAttribute('path');
             if (!name) continue;
             const file = path.resolve(scope, name);
-            if (this.filter.shouldExcludeFile(file, root))
+            if (
+              this.filterService.shouldExcludeFile(file, root) &&
+              (this.filterService.isLocallyIgnored(file, root) ||
+                !structural.some((e) => exceptions.has(e.path) && inside(e.path, file)))
+            )
               throw new Error('目录变更涉及排除项，已停止提交 ' + file);
             if (!targets.has(file)) affected.add(file);
           }
@@ -213,9 +282,12 @@ export class SvnService {
             const allowed = new Set(
               (await this.status(scope)).filter((e) => e.type === 'unversioned').map((e) => e.path)
             );
-            if (paths.some((p) => !allowed.has(p))) throw new Error('新增条目被 SVN 忽略或状态已变化，请刷新清单');
+            if (paths.some((p) => !allowed.has(p)))
+              throw new Error('新增条目被 SVN 忽略或状态已变化，请刷新清单');
           }
-          await withTargets(paths, (args) => this.executeSvnCommand(['add', '--depth', 'empty', ...args], scope));
+          await withTargets(paths, (args) =>
+            this.executeSvnCommand(['add', '--depth', 'empty', ...args], scope)
+          );
         }
         if (missing.length) {
           for (const e of missing) {
@@ -266,7 +338,7 @@ export class SvnService {
             '取消'
           );
           if (answer !== '更新后确认重试' && answer !== '仅更新不重试') return { status: 'cancelled' };
-          const result = await this.updateNow(selected.length === 1 && !expected ? selected[0] : scope);
+          const result = await this.updateNow(direct ? selected[0] : scope);
           if (result.status !== 'updated' || answer === '仅更新不重试') return { status: result.status };
           if (
             (await vscode.window.showWarningMessage(
@@ -284,14 +356,18 @@ export class SvnService {
 
   update(target: string): Promise<UpdateResult> {
     return this.write(target, async (root) => {
-      if (this.filter.shouldExcludeFile(target, root)) return { status: 'skipped', output: '目标在排除列表内' };
+      if (this.filterService.shouldExcludeFile(target, root))
+        return { status: 'skipped', output: '目标在排除列表内' };
       return this.updateNow(target);
     });
   }
   private async updateNow(target: string): Promise<UpdateResult> {
     if (!(await prepareDocuments([target], true))) return { status: 'cancelled', output: '已取消更新' };
     const cwd = await existingDirectory(target);
-    const output = await this.executeSvnCommand(['update', '--accept', 'postpone', '--', svnTarget(target)], cwd);
+    const output = await this.executeSvnCommand(
+      ['update', '--accept', 'postpone', '--', svnTarget(target)],
+      cwd
+    );
     if ((await this.status(target, false)).some((f) => f.type === 'conflict'))
       return { status: 'conflict', output };
     return { status: /^(Skipped|跳过|已跳过)/im.test(output) ? 'skipped' : 'updated', output };
@@ -303,7 +379,7 @@ export class SvnService {
       if (
         recursive &&
         command[0] === 'revert' &&
-        files.some((file) => this.filter.shouldExcludeFolder(file, root))
+        files.some((file) => this.filterService.shouldExcludeFolder(file, root))
       )
         throw new Error('该目录已被排除，未执行恢复');
       if (!(await prepareDocuments(files, recursive))) throw new Error('已取消操作');
@@ -341,7 +417,10 @@ export class SvnService {
   }
   async unlockFile(file: string, force = false) {
     await this.write(file, () =>
-      this.executeSvnCommand(['unlock', ...(force ? ['--force'] : []), '--', svnTarget(file)], path.dirname(file))
+      this.executeSvnCommand(
+        ['unlock', ...(force ? ['--force'] : []), '--', svnTarget(file)],
+        path.dirname(file)
+      )
     );
   }
   async getLockInfo(file: string) {

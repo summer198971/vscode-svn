@@ -39,11 +39,21 @@
     "onCommand:vscode-svn.lockFile",
     "onCommand:vscode-svn.unlockFile",
     "onCommand:vscode-svn.showLockInfo",
+    "onCommand:vscode-svn.openChanges",
+    "onCommand:vscode-svn.ignoreLocal",
+    "onCommand:vscode-svn.unignoreLocal",
+    "onCommand:vscode-svn.ignoreShared",
+    "onCommand:vscode-svn.unignoreShared",
+    "onCommand:vscode-svn.untrack",
     "workspaceContains:.svn"
   ],
   "main": "./out/extension.js",
   "contributes": {
     "commands": [
+      {
+        "command": "vscode-svn.openChanges",
+        "title": "SVN: 版本管理"
+      },
       {
         "command": "vscode-svn.uploadFile",
         "title": "SVN: 上传文件"
@@ -101,6 +111,26 @@
         "title": "SVN: 显示过滤信息"
       },
       {
+        "command": "vscode-svn.ignoreLocal",
+        "title": "SVN: 仅本地忽略"
+      },
+      {
+        "command": "vscode-svn.unignoreLocal",
+        "title": "SVN: 取消本地忽略"
+      },
+      {
+        "command": "vscode-svn.ignoreShared",
+        "title": "SVN: 团队共享忽略"
+      },
+      {
+        "command": "vscode-svn.unignoreShared",
+        "title": "SVN: 取消团队共享忽略"
+      },
+      {
+        "command": "vscode-svn.untrack",
+        "title": "SVN: 停止版本控制并保留本地文件"
+      },
+      {
         "command": "vscode-svn.showAICacheStats",
         "title": "SVN: 显示AI缓存统计"
       },
@@ -149,6 +179,10 @@
       {
         "id": "vscode-svn.submenu",
         "label": "SVN"
+      },
+      {
+        "id": "vscode-svn.ignoreMenu",
+        "label": "忽略与版本控制"
       }
     ],
     "menus": {
@@ -166,7 +200,39 @@
           "group": "2_svn"
         }
       ],
+      "vscode-svn.ignoreMenu": [
+        {
+          "command": "vscode-svn.ignoreLocal",
+          "group": "1_local@1"
+        },
+        {
+          "command": "vscode-svn.unignoreLocal",
+          "group": "1_local@2"
+        },
+        {
+          "command": "vscode-svn.ignoreShared",
+          "group": "2_shared@1"
+        },
+        {
+          "command": "vscode-svn.unignoreShared",
+          "group": "2_shared@2"
+        },
+        {
+          "command": "vscode-svn.untrack",
+          "group": "3_untrack@1"
+        }
+      ],
       "vscode-svn.submenu": [
+        {
+          "command": "vscode-svn.openChanges",
+          "when": "resourceScheme == file",
+          "group": "1_info@0"
+        },
+        {
+          "submenu": "vscode-svn.ignoreMenu",
+          "when": "resourceScheme == file",
+          "group": "5_ignore@1"
+        },
         {
           "command": "vscode-svn.showLocalRevision",
           "when": "resourceScheme == file",
@@ -366,6 +432,7 @@
           "default": [
             "node_modules",
             ".git",
+            ".svn-logs",
             ".vscode",
             "dist",
             "build",
@@ -455,7 +522,7 @@
     "copy-templates": "node scripts/templates.cjs",
     "watch": "node scripts/templates.cjs --watch",
     "pretest": "npm run compile",
-    "test": "node --test test/core.test.js test/operations.test.js test/history.test.js test/ai.test.js",
+    "test": "node --test test/core.test.js test/operations.test.js test/history.test.js test/ai.test.js test/integration.test.js test/ignore.test.js",
     "package": "vsce package",
     "test:browser": "npm run compile && node test/browser.cjs",
     "test:host": "bash test/host.sh"

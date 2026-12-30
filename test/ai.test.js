@@ -8,7 +8,6 @@ const {
   SvnLogPanel,
   CommitLogStorage,
   AiService,
-  SvnCommitPanel,
   AiCacheService,
   budgetDiff,
   settings,
@@ -90,7 +89,8 @@ test('认证面板刷新复用实例，测试时读取修改后的凭据', async
     return p;
   };
   activate(ctx);
-  assert.equal(Object.keys(commands).length, 25);
+  const declared = require('../package.json').contributes.commands.map((item) => item.command);
+  assert.deepEqual(Object.keys(commands).sort(), declared.sort());
   await commands['vscode-svn.manageCredentials']();
   const auth = new SvnAuthService(ctx);
   const url = 'https://example.org/svn/a';
@@ -110,7 +110,7 @@ test('认证面板刷新复用实例，测试时读取修改后的凭据', async
   assert.equal(panel.msg.success, true);
 });
 test('历史存储与工作副本隔离，只保存显式前缀，兼容旧提交历史', async (t) => {
-  const { wc, base, peer, file, svn, write, panel } = fixture(t);
+  const { wc, base, peer, file, svn, write, openCommitPanel } = fixture(t);
   const ctx = context(base);
   const logs = new CommitLogStorage(ctx, wc, 'A');
   logs.addLog('首行\n正文', file('a.txt'));
@@ -124,8 +124,8 @@ test('历史存储与工作副本隔离，只保存显式前缀，兼容旧提�
     JSON.stringify([{ message: '旧记录', filePath: file('a.txt'), timestamp: 1 }])
   );
   assert.equal(new CommitLogStorage(ctx, wc, 'C').getLogs()[0].message, '旧记录');
-  await panel._updateFileStatuses();
-  assert.equal(panel._fileStatuses.length, 0);
+  const panel = await openCommitPanel();
+  assert.equal(panel.changes().files.length, 0);
 });
 test('模型、仓库、用途、范围均影响缓存，超长差异为末尾文件保留预算', () => {
   const cache = Object.create(AiCacheService.prototype);
@@ -192,33 +192,43 @@ test('历史分析无可见文件时不调用模型，重新分析维持同一�
   assert.equal(inputs.length, 3);
   assert.equal(inputs[0], inputs[2]);
 });
-test('取消和异常均恢复单文件按钮，失败不会重试提交或保存历史', async () => {
-  const messages = [];
-  let calls = 0;
-  const panel = Object.assign(Object.create(SvnCommitPanel.prototype), {
-    filePath: 'a.txt',
-    diffProvider: { getDiff: async () => 'diff' },
-    diffContent: 'diff',
-    aiService: { generateCommitMessage: async () => '' },
-    svnService: {
-      commit: async () => {
-        calls++;
-        throw Error('失败');
-      }
-    },
-    panel: { webview: { postMessage: (m) => messages.push(m) } }
+test('取消和异常均恢复单文件按钮，失败不会重试提交或保存历史', async (t) => {
+  const { file, write, service, openCommitPanel, saved, head } = fixture(t);
+  write('a.txt', '修改内容');
+  const target = file('a.txt');
+  const panel = await openCommitPanel(target);
+  const original = AiService.prototype.generateCommitMessage;
+  t.after(() => {
+    AiService.prototype.generateCommitMessage = original;
   });
-  await panel.generateCommitMessage();
-  panel.aiService.generateCommitMessage = async () => {
-    throw Error('异常');
+  const inputs = [];
+  AiService.prototype.generateCommitMessage = async (diff) => {
+    inputs.push(diff);
+    if (inputs.length === 2) throw new Error('模型异常');
+    return '';
   };
-  await panel.generateCommitMessage();
-  assert.deepEqual(
-    messages.map((m) => m.command),
-    ['generationEnded', 'generationEnded']
-  );
-  await panel.commitFile('消息');
+  for (let i = 0; i < 2; i++) {
+    const start = panel.posted.length;
+    await panel.receive({ command: 'generate', files: [target], draft: '保留草稿', prefix: '' });
+    const output = panel.posted.slice(start);
+    assert.equal(output.filter((m) => m.command === 'busy').at(-1)?.active, false);
+    assert.equal(
+      output.some((m) => m.command === 'generated' && m.message),
+      false
+    );
+  }
+  assert.equal(inputs.length, 2);
+  assert.match(inputs[0], /修改内容/);
+  let calls = 0;
+  service.commitFiles = async () => {
+    calls++;
+    throw new Error('提交失败');
+  };
+  await panel.receive({ command: 'commit', files: [target], message: '消息' });
   assert.equal(calls, 1);
+  assert.equal(panel.closed, false);
+  assert.deepEqual(saved, []);
+  assert.equal(head(), 1);
 });
 test('自定义 API 取消会断开请求，并能正常重新生成', async (t) => {
   let abort;
@@ -322,19 +332,33 @@ test('单文件首行很长时仍能分配正文预算', () => {
   assert.ok(text.length <= 50000);
   assert.match(text, /已截断/);
 });
-test('只有未保存改动时单文件面板仍允许走保存确认', async (t) => {
-  const { file, service } = fixture(t);
+test('只有未保存改动时单文件面板允许保存后提交，取消后保留草稿和文档', async (t) => {
+  const { file, write, openCommitPanel, head, saved } = fixture(t);
   const target = file('a.txt');
-  vscode.workspace.textDocuments = [{ isDirty: true, uri: vscode.Uri.file(target) }];
-  const panel = Object.assign(Object.create(SvnCommitPanel.prototype), {
-    svnService: service,
-    panel: { webview: {} },
-    filePath: target,
-    getHtmlForWebview: (m) => m
-  });
-  await panel.updatePanelContent();
-  assert.equal(panel.hasChanges, true);
-  assert.match(panel.panel.webview.html, /未保存/);
+  const doc = {
+    isDirty: true,
+    uri: vscode.Uri.file(target),
+    save: async () => {
+      write('a.txt', '编辑器内的修改');
+      doc.isDirty = false;
+      return true;
+    }
+  };
+  vscode.workspace.textDocuments = [doc];
+  const panel = await openCommitPanel(target);
+  assert.match(panel.changes().files[0].label, /未保存/);
+  const submit = () => panel.receive({ command: 'commit', files: [target], message: '保存后提交' });
+  await submit();
+  assert.equal(head(), 1);
+  assert.equal(panel.closed, false);
+  assert.equal(doc.isDirty, true);
+  assert.equal(fs.readFileSync(target, 'utf8'), 'base');
+  assert.deepEqual(saved, []);
+  require('./fixture').answer('保存后继续');
+  await submit();
+  assert.equal(head(), 2);
+  assert.equal(doc.isDirty, false);
+  assert.deepEqual(saved, ['保存后提交']);
 });
 
 test('本机 SVN 服务按项目使用已保存账号，命令日志不包含认证参数', async (t) => {

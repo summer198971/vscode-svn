@@ -86,7 +86,10 @@ export class SvnWorkspace {
     let dir = await existingDirectory(target);
     // 在配置范围内先找最近的管理目录，嵌套工作副本和外部目录仍各自独立。
     if (configured && inside(configured, dir)) {
-      while (path.relative(configured, dir) && !(await fs.stat(path.join(dir, '.svn')).catch(() => undefined))) {
+      while (
+        path.relative(configured, dir) &&
+        !(await fs.stat(path.join(dir, '.svn')).catch(() => undefined))
+      ) {
         dir = path.dirname(dir);
       }
     }
@@ -114,7 +117,10 @@ export class SvnWorkspace {
       '--',
       svnTarget(path.resolve(target))
     ];
-    const list = parseSvnStatusOutput(await this.svn.executeSvnCommand(args, cwd, true, signal), cwd);
+    // --ignore-externals 仍会列出文件型外部引用，显式提交它会修改引用源。
+    const list = parseSvnStatusOutput(await this.svn.executeSvnCommand(args, cwd, true, signal), cwd).filter(
+      (entry) => !ignoreExternals || !entry.fileExternal
+    );
     const conflicts = list.filter((f) => f.type === 'conflict');
     if (!conflicts.length) return list;
     // 只排除元数据明确标记的冲突辅助文件，不能按文件名后缀猜测。
@@ -138,12 +144,23 @@ export class SvnWorkspace {
   async fileStatus(target: string): Promise<string> {
     const cwd = await existingDirectory(path.dirname(target));
     const xml = await this.svn.executeSvnCommand(
-      ['status', '--xml', '--no-ignore', '--verbose', '--depth', 'empty', '--', svnTarget(path.resolve(target))],
+      [
+        'status',
+        '--xml',
+        '--no-ignore',
+        '--verbose',
+        '--depth',
+        'empty',
+        '--',
+        svnTarget(path.resolve(target))
+      ],
       cwd
     );
+    const node = parseXml(xml).getElementsByTagName('wc-status').item(0);
+    if (node?.getAttribute('file-external') === 'true') return '外部引用';
     const item = parseSvnStatusOutput(xml, cwd).find((f) => f.path === path.resolve(target));
     if (item) return statusLabel(item);
-    const state = parseXml(xml).getElementsByTagName('wc-status').item(0)?.getAttribute('item');
+    const state = node?.getAttribute('item');
     if (state === 'ignored') return '已忽略';
     if (state === 'normal') return '无修改';
     return (await fs.lstat(target).catch(() => undefined)) ? '未版本控制' : '无修改';
@@ -152,10 +169,18 @@ export class SvnWorkspace {
   /** 新目录只读展开，避免在选择前改变工作副本。最终添加时还会用 SVN 核对忽略规则。 */
   async candidates(folder: string): Promise<ParsedStatusFile[]> {
     const root = await this.svn.workingCopyRoot(folder);
-    if (!root) return [];
+    if (!root || !inside(root, folder)) return [];
     let scope = path.resolve(folder);
-    while (scope !== root && (await this.fileStatus(scope)) === '未版本控制') scope = path.dirname(scope);
-    const entries = (await this.status(scope)).filter((e) => inside(folder, e.path) || inside(e.path, folder));
+    while (path.relative(root, scope)) {
+      const status = await this.fileStatus(scope);
+      if (status === '已删除' && path.relative(scope, folder)) return [];
+      if (status !== '未版本控制') break;
+      scope = path.dirname(scope);
+    }
+    const entries = (await this.status(scope)).filter(
+      (e) => inside(folder, e.path) || inside(e.path, folder)
+    );
+    const deleted = new Set(entries.filter((entry) => entry.type === 'deleted').map((entry) => entry.path));
     const result: ParsedStatusFile[] = [];
     let defaults: string | undefined;
     const ignores = new Map<string, string[]>();
@@ -186,6 +211,12 @@ export class SvnWorkspace {
     };
     for (const entry of entries) {
       if (entry.type === 'unversioned') {
+        // 保留本地的已删除目录中可能仍有草稿，SVN 不允许在其下重新登记子项。
+        if (deleted.size) {
+          let dir = path.dirname(entry.path);
+          while (!deleted.has(dir) && inside(root, dir) && path.relative(root, dir)) dir = path.dirname(dir);
+          if (deleted.has(dir)) continue;
+        }
         entry.directory = (await fs.lstat(entry.path).catch(() => undefined))?.isDirectory();
         if (entry.directory && !this.filter.shouldExcludeFile(entry.path, root)) {
           if (await fs.stat(path.join(entry.path, '.svn')).catch(() => undefined)) continue;

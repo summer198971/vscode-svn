@@ -24,10 +24,12 @@ svn commit -q -m '初始内容' peer
 svn checkout -q "file://$PWD/repo" wc
 for f in test.txt first/file.txt second/file.txt; do printf 'peer' > "peer/$f"; done
 svn commit -q -m '其他客户端的修改' peer
+mkdir discovery
+svn checkout -q "file://$PWD/repo" discovery/nested
 editor=${VSCODE_BIN:-/usr/share/code/code}
 timeout -k 5 60 xvfb-run -a "$editor" --disable-gpu --disable-workspace-trust --disable-updates --disable-extensions \
   --skip-welcome --skip-release-notes --user-data-dir="$PWD/profile" --extensions-dir="$PWD/ext" \
   --extensionDevelopmentPath="$PWD/extension" \
-  --extensionTestsPath="$PWD/host.cjs" "$PWD/wc" > run.log 2>&1 || { tail -50 run.log; exit 1; }
+  --extensionTestsPath="$PWD/host.cjs" "$PWD/wc" > run.log 2>&1 || { tail -n 50 run.log; if [[ -f host-result.log ]]; then cat host-result.log; fi; exit 1; }
 cat host-result.log
 grep -q '^结束 true$' host-result.log

@@ -1,99 +1,65 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="zh-CN">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>SVN日志: {{TARGET_NAME}}</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-{{NONCE}}'">
+    <title>SVN 日志</title>
     <link rel="stylesheet" href="{{STYLE_URI}}">
 </head>
 <body>
-    <div class="toolbar">
-        <div>
-            <button id="refreshButton">刷新</button>
-        </div>
-        <div>
-            <span>SVN日志: {{TARGET_NAME}}</span>
-            <span id="logCountInfo" class="log-count-info" style="margin-left: 10px; color: var(--vscode-descriptionForeground); font-size: 0.9em;"></span>
-        </div>
-    </div>
-    
-    <!-- 本地版本信息 -->
-    <div class="local-revision-info" id="localRevisionInfo" style="display: none;">
-        <div>
-            <span class="local-revision-label">本地基线版本</span>
-            <span id="localRevisionNumber">--</span>
-        </div>
-        <div>
-            <details id="remoteChanges" hidden><summary>远端待更新</summary><pre></pre></details>
-        </div>
-    </div>
-    
-    <!-- 日志筛选表单 -->
-    <div class="filter-form">
-        <div class="filter-mode-toggle">
-            <label class="filter-label">
-                <input type="checkbox" id="dateFilterToggle" class="filter-checkbox">
-                <span>使用日期筛选</span>
-            </label>
-        </div>
-        
-        <!-- 修订版本筛选区域 -->
-        <div id="revisionFilterSection">
-            <div class="filter-group">
-                <span class="filter-label">修订版本:</span>
-                <input type="text" id="revisionFilter" class="filter-input" placeholder="如: 100 或 100:200">
+    <header>
+        <strong>SVN</strong>
+        <button id="commit">提交</button>
+        <button class="current" aria-current="page" id="log">日志</button>
+        <span class="separator"></span>
+        <button id="target" class="arrow" title="{{TARGET_PATH}} · 切换工作副本"><span>{{TARGET_NAME}}</span></button>
+        <button id="refresh" title="刷新日志 (F5)" aria-label="刷新日志">
+            <svg viewBox="0 0 16 16"><path d="M2 2v4h4M14 14v-4h-4M2 6a6.25 6.25 0 0 1 11.7 0M14 10A6.25 6.25 0 0 1 2.3 10"/></svg>
+        </button>
+    </header>
+    <main>
+        <aside id="sidebar">
+            <div class="bar"><input type="search" id="branchSearch" aria-label="搜索分支或路径" placeholder="分支或路径"></div>
+            <div id="branches" role="listbox" aria-label="仓库路径"></div>
+            <small id="warning" hidden>部分目录无法列出</small>
+        </aside>
+        <section class="history">
+            <form class="bar" id="filters">
+                <input type="search" id="search" placeholder="文本或修订号" aria-label="文本或修订号" title="搜索提交说明、修订号或区间（如 r10:50），回车筛选">
+                <button type="button" class="arrow" data-filter="branch">分支</button>
+                <button type="button" class="arrow" data-filter="version">版本</button>
+                <button type="button" class="arrow" data-filter="user">用户</button>
+                <button type="button" class="arrow" data-filter="date">日期</button>
+                <button type="button" class="arrow" data-filter="file">路径</button>
+                <button type="button" id="clear" title="清除筛选" aria-label="清除筛选"><svg viewBox="0 0 16 16"><path d="M3 3l10 10M3 13L13 3"/></svg></button>
+                <div id="popup" hidden>
+                    <label id="version" hidden>版本<input id="revision" type="search" placeholder="如 100 或 r10:50,60"></label>
+                    <label id="user" hidden>用户<input id="author" type="search" list="authors" placeholder="作者名称"><datalist id="authors"></datalist></label>
+                    <div id="date" hidden><button type="button" id="recent">最近三天</button><label>从<input type="date" id="start"></label><label>到<input type="date" id="end"></label></div>
+                    <label id="file" hidden>路径<input type="search" id="path" list="paths" placeholder="路径片段或 / 开头的完整路径"><datalist id="paths"></datalist></label>
+                    <div class="actions"><button type="button" id="resetField">清除</button><button type="submit" class="primary">应用</button></div>
+                </div>
+            </form>
+            <div id="revisions" role="listbox" aria-label="修订记录" tabindex="0"></div>
+            <div id="state" role="status">正在加载日志…</div>
+            <div class="local">
+                <span id="localRevisionNumber"></span>
+                <details id="remoteChanges" hidden><summary></summary><pre></pre></details>
             </div>
-        </div>
-        
-        <!-- 日期筛选区域 -->
-        <div id="dateFilterSection" style="display: none;">
-            <div class="filter-group">
-                <span class="filter-label">起始日期:</span>
-                <input type="date" id="startDateFilter" class="filter-input">
+            <footer><span id="count"></span><button id="more" hidden>加载更多</button></footer>
+        </section>
+        <section class="details">
+            <div class="bar">
+                <span id="changed">变更文件</span>
+                <label><input type="checkbox" id="related" checked>仅相关</label>
+                <button id="compare" disabled title="双击文件或按 Enter 查看差异">差异</button>
+                <button id="aiAnalysisButton" disabled title="分析当前显示的文件">AI 分析</button>
             </div>
-            <div class="filter-group">
-                <span class="filter-label">结束日期:</span>
-                <input type="date" id="endDateFilter" class="filter-input">
-            </div>
-        </div>
-        
-        <div class="filter-group">
-            <span class="filter-label">作者:</span>
-            <input type="text" id="authorFilter" class="filter-input" placeholder="作者名称">
-        </div>
-        <div class="filter-group">
-            <span class="filter-label">内容:</span>
-            <input type="text" id="contentFilter" class="filter-input" placeholder="日志内容">
-        </div>
-        <button id="filterButton" class="filter-button">筛选</button>
-        <button id="clearFilterButton" class="filter-button filter-clear">清除</button>
-        <div class="filter-result" id="filterResult"></div>
-    </div>
-    
-    <div class="container">
-        <div class="log-list" id="logList">
-            <!-- 日志列表头部信息 -->
-            <div class="log-list-header" id="logListHeader" style="display: none; padding: 10px; border-bottom: 1px solid var(--vscode-panel-border); background-color: var(--vscode-editor-background); position: sticky; top: 0; z-index: 10;">
-                <div class="log-count-summary" id="logCountSummary" style="font-weight: bold; color: var(--vscode-foreground);"></div>
-                <div class="log-filter-status" id="logFilterStatus" style="font-size: 0.9em; color: var(--vscode-descriptionForeground); margin-top: 3px;"></div>
-            </div>
-            
-            <div class="empty-state">
-                <div class="empty-icon">📋</div>
-                <div>加载中，请稍候...</div>
-            </div>
-        </div>
-        <div class="log-details" id="logDetails">
-            <div class="empty-state">
-                <div class="empty-icon">📝</div>
-                <div>请选择一个日志条目查看详情</div>
-            </div>
-        </div>
-    </div>
-    <div class="loading" id="loading">
-        <div class="loading-text">加载中...</div>
-    </div>
-    
+            <div id="files" role="listbox" aria-label="变更文件" tabindex="0"></div>
+            <article><div id="message"></div><div id="metadata"><button id="copy" title="复制修订号"></button><span id="info"></span></div></article>
+        </section>
+    </main>
     <script src="{{SCRIPT_URI}}"></script>
 </body>
-</html> 
+</html>
